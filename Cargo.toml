@@ -2,7 +2,8 @@
 name = "note_sync"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight macOS menu-bar Markdown note sync (git) + qmd search"
+default-run = "harness-desktop"
+description = "macOS Harness manager and Note Sync desktop tools"
 license = "MIT"
 
 [dependencies]
@@ -12,15 +13,16 @@ eframe = { version = "0.31", default-features = true }
 egui = "0.31"
 egui_commonmark = { version = "0.20", default-features = false, features = ["pulldown_cmark"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3"
 tray-icon = "0.21"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
 
-[dev-dependencies]
-tempfile = "3"
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 lto = true

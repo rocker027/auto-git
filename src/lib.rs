@@ -1,11 +1,16 @@
 pub mod app_ui;
 pub mod config;
 pub mod controls;
+pub mod desktop_shell;
 pub mod editor;
 pub mod editor_view;
 pub mod extra_search;
 pub mod git_ops;
 pub mod git_push;
+pub mod harness_prefs;
+pub mod harness_runtime;
+pub mod harness_source;
+pub mod harness_ui;
 pub mod history;
 pub mod history_view;
 pub mod labels;

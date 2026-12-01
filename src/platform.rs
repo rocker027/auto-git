@@ -47,13 +47,27 @@ pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
 
 /// The system folder picker. Ok(None) when the user cancels.
 pub fn choose_folder() -> Result<Option<PathBuf>, String> {
-    let output = std::process::Command::new("osascript")
+    choose_folder_with_prompt("選擇筆記資料夾")
+}
+
+/// Select an editable Harness checkout without registering it for backup.
+pub fn choose_harness_folder() -> Result<Option<PathBuf>, String> {
+    choose_folder_with_prompt("選擇 Harness 設定來源")
+}
+
+fn choose_folder_with_prompt(prompt: &str) -> Result<Option<PathBuf>, String> {
+    let output = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
-        .arg("POSIX path of (choose folder with prompt \"選擇筆記資料夾\")")
+        .arg("on run argv\nreturn POSIX path of (choose folder with prompt (item 1 of argv))\nend run")
+        .arg(prompt)
         .output()
         .map_err(|err| format!("無法開啟選擇視窗：{err}"))?;
     if !output.status.success() {
-        return Ok(None);
+        let error = String::from_utf8_lossy(&output.stderr);
+        if error.contains("(-128)") {
+            return Ok(None);
+        }
+        return Err(format!("無法選擇資料夾：{}", error.trim()));
     }
     let text = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
     let trimmed = text.trim();

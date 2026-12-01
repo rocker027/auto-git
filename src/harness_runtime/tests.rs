@@ -1,0 +1,181 @@
+use super::*;
+use serde_json::json;
+use std::fs;
+
+#[test]
+fn labels_attach_to_matching_hash_even_when_deployments_change_between_reads() {
+    let old = "a".repeat(64);
+    let new = "b".repeat(64);
+    let actual = json!({"tool_release":old,"deployed":{"codex":{"release_hash":new,"skills_release_hash":old}}});
+    let info = preview::identity(&actual, b"2026.11.25.2 (aaaaaaaaaaaa)").unwrap();
+    assert_eq!(info.tool, "2026.11.25.2（aaaaaaaaaaaa）");
+    assert_eq!(info.clis[1].1, "bbbbbbbbbbbb");
+    assert_eq!(info.clis[1].2, info.tool);
+    assert_eq!(info.clis[3].1, "未部署");
+}
+
+#[test]
+fn stale_or_malformed_preview_cannot_be_treated_as_publishable() {
+    let digest = "0".repeat(64);
+    let mut plan = json!({"plan_hash":digest,"release_hash":digest,"noop":false,"changes":[],"warnings":[],"clis":["codex"]});
+    assert!(preview::summarize(&plan).is_err());
+    plan["noop"] = Value::Bool(true);
+    assert!(!preview::summarize(&plan).unwrap().1);
+    plan["blockers"] = json!(["fixture conflict"]);
+    assert!(preview::summarize(&plan)
+        .unwrap_err()
+        .to_string()
+        .contains("fixture conflict"));
+}
+
+fn write_fixture_file(root: &Path, name: &str, content: &[u8]) {
+    let file = root.join(name);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, content).unwrap();
+}
+
+/// The manager and its supported policy schema come from a local harness installation.
+/// Every operation, including git subprocesses, uses the isolated home and state.
+#[test]
+#[ignore = "requires an installed harness and Python >= 3.11"]
+fn installed_manager_round_trip_in_isolated_home() -> Result<()> {
+    let mut runtime = Runtime::discover()?;
+    let fixture = tempfile::tempdir()?;
+    let base = fixture.path().canonicalize()?;
+    runtime.home = base.join("home");
+    runtime.state = base.join("state");
+    fs::create_dir(&runtime.home)?;
+    assert!(runtime
+        .identity()?
+        .clis
+        .iter()
+        .all(|(_, instructions, skills)| instructions == "未部署" && skills == "未部署"));
+    let source = base.join("source");
+    let mut profile: Value =
+        serde_json::from_slice(&fs::read(runtime.root.join("profiles/harness.json"))?)?;
+    for cli in profile["clis"].as_object_mut().unwrap().values_mut() {
+        cli.as_object_mut().unwrap().remove("links");
+    }
+    let mut catalog: Value =
+        serde_json::from_slice(&fs::read(runtime.root.join("profiles/mcp.json"))?)?;
+    for service in catalog["services"].as_object_mut().unwrap().values_mut() {
+        service["global_clis"] = json!([]);
+    }
+    write_fixture_file(
+        &source,
+        "profiles/harness.json",
+        &serde_json::to_vec(&profile)?,
+    );
+    write_fixture_file(&source, "profiles/mcp.json", &serde_json::to_vec(&catalog)?);
+    for role in ["core", "coding", "research"] {
+        write_fixture_file(
+            &source,
+            &format!("ai_guide/profiles/{role}.md"),
+            role.as_bytes(),
+        );
+    }
+    let skill = "skills/sample/SKILL.md";
+    let initial = "---\nname: sample\ndescription: fixture\nmetadata: {category: fixture, harness_roles: [coding]}\n---\nfirst";
+    write_fixture_file(&source, skill, initial.as_bytes());
+    write_fixture_file(&source, "tools/harness.py", b"# fixture source only\n");
+    assert!(Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&source)
+        .status()?
+        .success());
+    let editor = crate::harness_source::Source::open(&source)?;
+    let documents = editor.documents()?;
+    let full = runtime.plan(&source, Scope::Configuration)?;
+    assert!(full.can_apply);
+    assert!(!runtime.state.exists(), "preview wrote state");
+    let result = runtime.publish(&full)?;
+    assert!(result.verified, "{}", result.verification);
+    let first_receipt = result.receipt.unwrap();
+    assert!(first_receipt.starts_with(&runtime.state));
+    assert!(runtime
+        .rollback(Scope::Configuration, &first_receipt)
+        .is_err());
+
+    let instructions = "ai_guide/profiles/coding.md";
+    let instruction_doc = documents
+        .iter()
+        .find(|doc| doc.relative == Path::new(instructions))
+        .unwrap();
+    let original = editor.read(instruction_doc)?;
+    editor.save(instruction_doc, &original, "updated")?;
+    let stale = runtime.plan(&source, Scope::Instructions)?;
+    write_fixture_file(&source, instructions, b"another change");
+    assert!(runtime.publish(&stale).is_err(), "stale plan accepted");
+    for scope in [Scope::Instructions, Scope::Skills] {
+        if scope == Scope::Skills {
+            let doc = documents
+                .iter()
+                .find(|doc| doc.relative == Path::new(skill))
+                .unwrap();
+            editor.save(doc, initial, &format!("{initial}\nsecond"))?;
+        }
+        let before = runtime.identity()?.clis;
+        let plan = runtime.plan(&source, scope)?;
+        assert!(plan.can_apply);
+        let release = runtime.publish(&plan)?;
+        assert!(release.verified, "{}", release.verification);
+        assert_ne!(runtime.identity()?.clis, before);
+        assert!(!runtime.plan(&source, scope)?.can_apply);
+        let receipt = release.receipt.unwrap();
+        if scope == Scope::Instructions {
+            let deployed_file = runtime.home.join(".codex/AGENTS.md");
+            let contents = fs::read(&deployed_file)?;
+            fs::write(&deployed_file, b"edited after publication")?;
+            assert!(runtime.rollback(scope, &receipt).is_err());
+            assert_eq!(fs::read(&deployed_file)?, b"edited after publication");
+            fs::write(&deployed_file, contents)?;
+        }
+        runtime.rollback(scope, &receipt)?;
+        assert_eq!(runtime.identity()?.clis, before);
+        assert!(runtime.plan(&source, scope)?.can_apply);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_failure_preserves_the_completed_transaction_receipt() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let fake = root.join("manager-fixture");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$*" in
+    *--expected-plan*) echo '{"status":"applied","receipt_path":"/fixture/receipt.json"}' ;;
+    *) echo '{"error":"fixture verify failed","status":"failed"}'; exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let runtime = Runtime {
+        python: fake,
+        root: root.clone(),
+        home: root.clone(),
+        state: root.clone(),
+    };
+    let plan = Plan {
+        hash: "a".repeat(64),
+        summary: String::new(),
+        can_apply: true,
+        scope: Scope::Skills,
+        source: root.clone(),
+        manager: root.clone(),
+        state: root,
+    };
+    let published = runtime.publish(&plan)?;
+    assert!(!published.verified);
+    assert!(published.verification.contains("fixture verify failed"));
+    assert_eq!(
+        published.receipt,
+        Some(PathBuf::from("/fixture/receipt.json"))
+    );
+    Ok(())
+}

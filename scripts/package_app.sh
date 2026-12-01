@@ -5,8 +5,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="${HOME}/.rustup/toolchains/stable-aarch64-apple-darwin/bin:${PATH}"
 
-APP_NAME="Note Sync"
-BUNDLE_ID="app.notesync.note-sync"
+case "${1:-}" in
+  "") APP_NAME="Harness Desktop"; EXECUTABLE="harness-desktop"; BUNDLE_ID="app.harness.desktop" ;;
+  --notes) APP_NAME="Note Sync"; EXECUTABLE="note_sync"; BUNDLE_ID="app.notesync.note-sync" ;;
+  *) echo "Usage: $0 [--notes]" >&2; exit 2 ;;
+esac
 DIST="${ROOT}/dist"
 APP="${DIST}/${APP_NAME}.app"
 ICON_SRC="${ROOT}/assets/icon/icon-1024.png"
@@ -21,10 +24,12 @@ fi
 echo "==> cargo build --release"
 (
   cd "${ROOT}"
-  cargo build --release
+  # rust-objcopy loads the toolchain's LLVM when stripping the macOS binary.
+  export DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_FALLBACK_LIBRARY_PATH:+:${DYLD_FALLBACK_LIBRARY_PATH}}"
+  cargo build --locked --release --bin "${EXECUTABLE}"
 )
 
-BIN="${ROOT}/target/release/note_sync"
+BIN="${CARGO_TARGET_DIR:-${ROOT}/target}/release/${EXECUTABLE}"
 if [[ ! -x "${BIN}" ]]; then
   echo "missing binary: ${BIN}" >&2
   exit 1
@@ -50,8 +55,8 @@ iconutil -c icns "${ICONSET}" -o "${ICNS}"
 
 echo "==> assemble ${APP}"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
-cp "${BIN}" "${APP}/Contents/MacOS/note_sync"
-chmod +x "${APP}/Contents/MacOS/note_sync"
+cp "${BIN}" "${APP}/Contents/MacOS/${EXECUTABLE}"
+chmod +x "${APP}/Contents/MacOS/${EXECUTABLE}"
 cp "${ICNS}" "${APP}/Contents/Resources/AppIcon.icns"
 
 cat > "${APP}/Contents/Info.plist" <<PLIST
@@ -64,7 +69,7 @@ cat > "${APP}/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key>
   <string>${APP_NAME}</string>
   <key>CFBundleExecutable</key>
-  <string>note_sync</string>
+  <string>${EXECUTABLE}</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
@@ -89,9 +94,10 @@ PLIST
 
 # Ad-hoc sign so Gatekeeper is less noisy for local runs.
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep -s - "${APP}" 2>/dev/null || true
+  codesign --force -s - "${APP}"
+  codesign --verify --strict "${APP}"
 fi
 
 echo "==> done"
 echo "${APP}"
-ls -lh "${APP}/Contents/MacOS/note_sync" "${APP}/Contents/Resources/AppIcon.icns"
+ls -lh "${APP}/Contents/MacOS/${EXECUTABLE}" "${APP}/Contents/Resources/AppIcon.icns"
