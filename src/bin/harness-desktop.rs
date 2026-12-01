@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+#[path = "harness-desktop/native_quit.rs"]
+mod native_quit;
+
 use eframe::egui;
 use note_sync::desktop_shell::{install_cjk_fallback, make_app_menu, make_icon};
 use note_sync::harness_ui::HarnessApp;
@@ -22,7 +26,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(Window::new(cc)))),
+        Box::new(|cc| Ok(Box::new(Window::new(cc)?))),
     )
 }
 
@@ -30,13 +34,14 @@ struct Window {
     app: HarnessApp,
     quit_requested: Arc<AtomicBool>,
     confirm_quit: bool,
-    allow_quit: bool,
+    #[cfg(target_os = "macos")]
+    _native_quit: native_quit::NativeQuit,
     _menu: Option<Menu>,
     tray: Option<TrayIcon>,
 }
 
 impl Window {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> anyhow::Result<Self> {
         install_cjk_fallback(&cc.egui_ctx);
         theme::apply_style(&cc.egui_ctx);
         let show = MenuItem::new("顯示 Harness Desktop", true, None);
@@ -58,31 +63,18 @@ impl Window {
             vec![quit.id().clone(), app_quit.id().clone()],
             quit_requested.clone(),
         );
-        Self {
+        #[cfg(target_os = "macos")]
+        let native_quit =
+            native_quit::NativeQuit::install(cc.egui_ctx.clone(), quit_requested.clone())?;
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            _native_quit: native_quit,
             app: HarnessApp::new(cc),
             quit_requested,
             confirm_quit: false,
-            allow_quit: false,
             _menu: app_menu,
             tray,
-        }
-    }
-
-    fn handle_close(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) || self.allow_quit {
-            return;
-        }
-        let quitting = self.quit_requested.swap(false, Ordering::SeqCst) || self.tray.is_none();
-        if quitting && !self.app.should_hold_window() {
-            return;
-        }
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        if quitting {
-            window_life::show_app(ctx);
-            self.confirm_quit = true;
-        } else {
-            window_life::hide_app(ctx);
-        }
+        })
     }
 
     fn quit_dialog(&mut self, ctx: &egui::Context) {
@@ -90,10 +82,11 @@ impl Window {
             return;
         }
         egui::Modal::new("quit_harness".into()).show(ctx, |ui| {
-            if self.app.busy() {
+            if self.app.exit_busy() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 ui.heading("操作進行中");
                 ui.label("請等目前操作結束，再結束 Harness Desktop。");
-            } else if self.app.should_hold_window() {
+            } else if self.app.should_hold_exit() {
                 ui.heading("捨棄尚未儲存的修改？");
             } else {
                 ui.heading("結束 Harness Desktop？");
@@ -102,15 +95,15 @@ impl Window {
                 if ui.button("留在程式中").clicked() {
                     self.confirm_quit = false;
                 }
-                if !self.app.busy() {
-                    let label = if self.app.should_hold_window() {
+                if !self.app.exit_busy() {
+                    let label = if self.app.should_hold_exit() {
                         "捨棄並結束"
                     } else {
                         "結束"
                     };
                     if ui.button(label).clicked() {
-                        self.app.discard_draft();
-                        self.allow_quit = true;
+                        self.app.discard_for_exit();
+                        self.quit_requested.store(true, Ordering::SeqCst);
                         self.confirm_quit = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -120,10 +113,91 @@ impl Window {
     }
 }
 
+/// Return true when a quit request must wait for a draft or background job.
+fn close_needs_confirmation(
+    ctx: &egui::Context,
+    quit_requested: &AtomicBool,
+    has_tray: bool,
+    hold: bool,
+) -> bool {
+    if !ctx.input(|i| i.viewport().close_requested()) {
+        return false;
+    }
+    let quitting = quit_requested.swap(false, Ordering::SeqCst) || !has_tray;
+    if quitting && !hold {
+        return false;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    if quitting {
+        window_life::show_app(ctx);
+    } else {
+        window_life::hide_app(ctx);
+    }
+    quitting
+}
+
 impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.handle_close(ctx);
         self.app.update(ctx, frame);
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.app.save_note_before_leaving()
+            && self.tray.is_some()
+            && !self.quit_requested.load(Ordering::SeqCst)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if close_needs_confirmation(
+            ctx,
+            &self.quit_requested,
+            self.tray.is_some(),
+            self.app.should_hold_exit(),
+        ) {
+            self.confirm_quit = true;
+        }
         self.quit_dialog(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.app.finish_notes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_events_hide_the_window_or_gate_quit_on_the_current_workspace_state() {
+        for (quit, has_tray, hold, confirm, cancel) in [
+            (false, true, true, false, true), // red button keeps the draft in memory
+            (true, true, false, false, false), // clean explicit quit
+            (true, true, true, true, true),   // dirty or busy after this frame's events
+            (false, false, true, true, true), // no tray to bring a hidden window back
+            (false, false, false, false, false),
+        ] {
+            let ctx = egui::Context::default();
+            let requested = AtomicBool::new(quit);
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let frame = ctx.run(input, |ctx| {
+                assert_eq!(
+                    close_needs_confirmation(ctx, &requested, has_tray, hold),
+                    confirm
+                );
+            });
+            assert!(!requested.load(Ordering::SeqCst));
+            assert_eq!(
+                frame.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::CancelClose),
+                cancel
+            );
+        }
     }
 }

@@ -20,7 +20,7 @@ fn stale_or_malformed_preview_cannot_be_treated_as_publishable() {
     let mut plan = json!({"plan_hash":digest,"release_hash":digest,"noop":false,"changes":[],"warnings":[],"clis":["codex"]});
     assert!(preview::summarize(&plan).is_err());
     plan["noop"] = Value::Bool(true);
-    assert!(!preview::summarize(&plan).unwrap().1);
+    assert!(preview::summarize(&plan).unwrap().0.noop);
     plan["blockers"] = json!(["fixture conflict"]);
     assert!(preview::summarize(&plan)
         .unwrap_err()
@@ -163,6 +163,8 @@ esac
     };
     let plan = Plan {
         hash: "a".repeat(64),
+        release_hash: "b".repeat(64),
+        clis: vec!["codex".into()],
         summary: String::new(),
         can_apply: true,
         scope: Scope::Skills,
@@ -177,5 +179,73 @@ esac
         published.receipt,
         Some(PathBuf::from("/fixture/receipt.json"))
     );
+    Ok(())
+}
+
+#[test]
+fn legacy_registered_cli_reports_an_unregistered_skill_version() {
+    let actual = json!({"tool_release":"a".repeat(64),"deployed":{"codex":{"release_hash":"b".repeat(64),"skills_release_hash":null}}});
+    let info = preview::identity(&actual, b"").unwrap();
+    assert_eq!(info.clis[1].2, "版本未登記");
+    assert_eq!(info.clis[0].2, "未部署");
+}
+
+#[cfg(unix)]
+#[test]
+fn full_publication_checks_both_registered_versions_for_every_planned_cli() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let fake = root.join("fixture-manager");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$*" in
+  *--expected-plan*) echo '{"status":"applied","receipt":"/fixture/receipt.json"}' ;;
+  *" plan") cat plan.json ;;
+  *" verify") cat status.json ;;
+  *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let source = root.join("source");
+    write_fixture_file(&source, "profiles/harness.json", b"{}");
+    let release = "a".repeat(64);
+    let other = "b".repeat(64);
+    fs::write(
+        root.join("plan.json"),
+        serde_json::to_vec(&json!({
+            "clis":["claude","codex"],"plan_hash":"c".repeat(64),"release_hash":release,"noop":false,
+            "changes":[{"path":"example","changed":true,"before":{"kind":"absent"},"after":{"kind":"file"}}],"warnings":[]
+        }))?,
+    )?;
+    let runtime = Runtime {
+        root: root.clone(),
+        home: root.clone(),
+        state: root.join("state"),
+        python: fake,
+    };
+    let plan = runtime.plan(&source, Scope::Configuration)?;
+    let expected = json!({"release_hash":release,"skills_release_hash":release});
+    for entry in [
+        json!({"release_hash":other,"skills_release_hash":release}),
+        json!({"release_hash":release,"skills_release_hash":other}),
+        Value::Null,
+    ] {
+        let status = json!({"status":"healthy","clis":{"claude":expected,"codex":entry}});
+        fs::write(root.join("status.json"), serde_json::to_vec(&status)?)?;
+        let result = runtime.publish(&plan)?;
+        assert!(!result.verified, "another healthy deployment was accepted");
+        assert!(result.verification.contains("codex"));
+        assert!(result.receipt.is_some());
+    }
+    fs::write(
+        root.join("status.json"),
+        serde_json::to_vec(
+            &json!({"status":"healthy","clis":{"claude":expected,"codex":expected}}),
+        )?,
+    )?;
+    assert!(runtime.publish(&plan)?.verified);
     Ok(())
 }

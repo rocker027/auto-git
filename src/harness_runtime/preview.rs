@@ -31,7 +31,7 @@ pub(super) fn identity(value: &Value, human: &[u8]) -> Result<Identity> {
                     .get(short)
                     .map_or_else(|| short.into(), |version| format!("{version}（{short}）"))
             }
-            None if hash.is_null() => "未部署".into(),
+            None if hash.is_null() => "版本未登記".into(),
             _ => "未知".into(),
         }
     };
@@ -43,7 +43,9 @@ pub(super) fn identity(value: &Value, human: &[u8]) -> Result<Identity> {
     ]
     .into_iter()
     .map(|(key, name)| {
-        let entry = deployed.get(key).unwrap_or(&Value::Null);
+        let Some(entry) = deployed.get(key) else {
+            return (name.to_owned(), "未部署".into(), "未部署".into());
+        };
         (
             name.to_owned(),
             label(&entry["release_hash"]),
@@ -57,12 +59,12 @@ pub(super) fn identity(value: &Value, human: &[u8]) -> Result<Identity> {
     })
 }
 
-#[derive(Deserialize)]
-struct Preview {
-    plan_hash: String,
-    release_hash: String,
-    noop: bool,
-    clis: Vec<String>,
+#[derive(Debug, Deserialize)]
+pub(super) struct Preview {
+    pub plan_hash: String,
+    pub release_hash: String,
+    pub noop: bool,
+    pub clis: Vec<String>,
     changes: Vec<Change>,
     warnings: Vec<String>,
     #[serde(default)]
@@ -71,7 +73,7 @@ struct Preview {
     skill_changes: BTreeMap<String, SkillChanges>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct SkillChanges {
     add: Vec<String>,
     update: Vec<String>,
@@ -80,7 +82,7 @@ struct SkillChanges {
     previous_snapshot_unavailable: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Change {
     path: String,
     changed: bool,
@@ -88,13 +90,14 @@ struct Change {
     after: Value,
 }
 
-pub(super) fn summarize(value: &Value) -> Result<(String, bool, String)> {
+pub(super) fn summarize(value: &Value) -> Result<(Preview, String)> {
     let plan: Preview =
         serde_json::from_value(value.clone()).context("無法解讀 harness 發布預覽")?;
     ensure!(
         is_hash(&plan.plan_hash) && is_hash(&plan.release_hash),
         "預覽未提供有效 hash"
     );
+    ensure!(!plan.clis.is_empty(), "預覽缺少目標 CLI");
     let changed: Vec<_> = plan
         .changes
         .iter()
@@ -118,14 +121,14 @@ pub(super) fn summarize(value: &Value) -> Result<(String, bool, String)> {
         };
         writeln!(summary, "{action}  {}", change.path)?;
     }
-    for (path, action) in plan.cleanup {
+    for (path, action) in &plan.cleanup {
         writeln!(summary, "清理（{action}）  {path}")?;
     }
-    for (cli, changes) in plan.skill_changes {
+    for (cli, changes) in &plan.skill_changes {
         for (action, names) in [
-            ("新增", changes.add),
-            ("更新", changes.update),
-            ("移除", changes.remove),
+            ("新增", &changes.add),
+            ("更新", &changes.update),
+            ("移除", &changes.remove),
         ] {
             if !names.is_empty() {
                 writeln!(summary, "技能 {cli}（{action}）  {}", names.join("、"))?;
@@ -135,7 +138,7 @@ pub(super) fn summarize(value: &Value) -> Result<(String, bool, String)> {
             writeln!(summary, "提示  {cli} 上次的技能快照無法取得")?;
         }
     }
-    for warning in plan.warnings {
+    for warning in &plan.warnings {
         writeln!(summary, "提示  {warning}")?;
     }
     if let Some(blockers) = value
@@ -148,5 +151,5 @@ pub(super) fn summarize(value: &Value) -> Result<(String, bool, String)> {
             Value::Array(blockers.clone())
         ));
     }
-    Ok((plan.plan_hash, !plan.noop, summary))
+    Ok((plan, summary))
 }

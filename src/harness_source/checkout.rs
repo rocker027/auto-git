@@ -2,20 +2,22 @@
 pub(super) use unix::Checkout;
 
 #[cfg(unix)]
+mod replacement;
+
+#[cfg(unix)]
 mod unix {
     use super::super::valid_skill_id;
+    use super::replacement::Replacement;
     use anyhow::{bail, ensure, Context, Result};
     use rustix::fs::{
-        flock, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, FlockOperation, Mode,
-        OFlags, CWD,
+        flock, openat, statat, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, CWD,
     };
     use rustix::io::Errno;
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
     const OPEN_DIR: OFlags = OFlags::DIRECTORY
@@ -175,66 +177,142 @@ mod unix {
             relative: &Path,
             original: &str,
             updated: &str,
-        ) -> Result<()> {
+        ) -> Result<Option<String>> {
             let (dir, name) = self.parent(relative)?;
             let mut current = regular_file(&dir, name)?;
             let mut contents = String::new();
             current.read_to_string(&mut contents)?;
             ensure!(contents == original, CHANGED);
             if original == updated {
-                return Ok(());
+                return Ok(None);
             }
-            let permissions = current.metadata()?.permissions();
-            ensure!(!permissions.readonly(), "選取的來源檔案為唯讀");
-            let (temp_name, mut temp) = temporary_file(&dir)?;
-            let result = (|| -> Result<()> {
-                temp.write_all(updated.as_bytes())?;
-                temp.set_permissions(permissions)?;
-                temp.sync_all()?;
-                // Reopen from the checkout after the write to catch external edits and directory swaps.
-                let (fresh_dir, _) = self.parent(relative)?;
-                let earlier = dir.metadata()?;
-                let fresh = fresh_dir.metadata()?;
-                ensure!(
-                    earlier.dev() == fresh.dev() && earlier.ino() == fresh.ino(),
-                    CHANGED
-                );
-                contents.clear();
-                regular_file(&fresh_dir, name)?.read_to_string(&mut contents)?;
-                ensure!(contents == original, CHANGED);
-                renameat(&dir, temp_name.as_str(), &dir, name).context("無法原子取代來源檔案")?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = unlinkat(&dir, temp_name.as_str(), AtFlags::empty());
-            }
-            result
+            let expected = current.metadata()?;
+            ensure!(!expected.permissions().readonly(), "選取的來源檔案為唯讀");
+            let replacement = Replacement::prepare(&dir, &current, updated)?;
+            // Reopen from the checkout before touching the original directory entry.
+            let (fresh_dir, _) = self.parent(relative)?;
+            let earlier = dir.metadata()?;
+            let fresh = fresh_dir.metadata()?;
+            ensure!(
+                earlier.dev() == fresh.dev() && earlier.ino() == fresh.ino(),
+                CHANGED
+            );
+            let mut before_swap = regular_file(&fresh_dir, name)?;
+            let observed = before_swap.metadata()?;
+            ensure!(
+                expected.dev() == observed.dev()
+                    && expected.ino() == observed.ino()
+                    && expected.ctime() == observed.ctime()
+                    && expected.ctime_nsec() == observed.ctime_nsec(),
+                CHANGED
+            );
+            contents.clear();
+            before_swap.read_to_string(&mut contents)?;
+            ensure!(contents == original, CHANGED);
+            drop(before_swap);
+            drop(current);
+            replacement.install(relative, name, &expected, original)
         }
     }
 
-    fn regular_file(dir: &File, name: &OsStr) -> Result<File> {
+    pub(super) fn regular_file(dir: &File, name: &OsStr) -> Result<File> {
         let file = File::from(openat(dir, name, OPEN_FILE, Mode::empty())?);
         ensure!(file.metadata()?.is_file(), "需要一般檔案");
         Ok(file)
     }
 
-    fn temporary_file(dir: &File) -> Result<(String, File)> {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".harness-desktop-{}-{sequence}.tmp", std::process::id());
-            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-            match openat(dir, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
-                Ok(file) => return Ok((name, File::from(file))),
-                Err(Errno::EXIST) => continue,
-                Err(err) => return Err(err).context("無法在來源目錄建立暫存檔"),
-            }
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        // Other tests fork Git processes, which can briefly inherit open file descriptors.
+        // Create the fixture in a process running only this test so AT_NODELETEBUSY can
+        // distinguish intentionally held files from files the test has closed.
+        #[cfg(target_os = "macos")]
+        fn delegate_to_isolated_process() -> bool {
+            const CHILD: &str = "NOTE_SYNC_TEST_ISOLATED_CHECKOUT";
+            let thread = std::thread::current();
+            let name = thread.name().expect("named test thread");
+            if std::env::var(CHILD).as_deref() == Ok(name) {
+                return false;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD, name)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{name}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            true
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn late_writes_through_an_open_descriptor_remain_recoverable_across_saves() -> Result<()> {
+            use std::io::Write;
+            if delegate_to_isolated_process() {
+                return Ok(());
+            }
+            let dir = tempfile::tempdir()?;
+            let path = Path::new("role.md");
+            let abs = dir.path().join(path);
+            std::fs::write(&abs, "first")?;
+            let mut writer = std::fs::OpenOptions::new().append(true).open(abs)?;
+            let checkout = Checkout::open(dir.path())?;
+            let warning = checkout
+                .replace(path, "first", "second")?
+                .expect("explain retained backup");
+            assert!(checkout.replace(path, "second", "third")?.is_none());
+            writer.write_all(b" plus a late edit")?;
+            drop(writer);
+            let files = std::fs::read_dir(dir.path())?
+                .map(|entry| entry.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let backup = files
+                .iter()
+                .find(|f| f.extension() == Some(OsStr::new("bak")))
+                .expect("the old open inode needs a recovery path");
+            assert!(warning.contains(backup.canonicalize()?.to_str().unwrap()));
+            assert_eq!(std::fs::read_to_string(backup)?, "first plus a late edit");
+            assert_eq!(checkout.text(path)?, "third");
+            assert_eq!(files.len(), 2);
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn saving_preserves_file_metadata_and_updates_contents() {
+            use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
+            use std::os::unix::fs::PermissionsExt;
+            if delegate_to_isolated_process() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = Path::new("role.md");
+            let abs = dir.path().join(path);
+            std::fs::write(&abs, "before").unwrap();
+            let current = File::open(&abs).unwrap();
+            current
+                .set_permissions(std::fs::Permissions::from_mode(0o640))
+                .unwrap();
+            let attr = "com.example.harness-metadata";
+            fsetxattr(&current, attr, b"keep", XattrFlags::empty()).unwrap();
+            drop(current);
+
+            let checkout = Checkout::open(dir.path()).unwrap();
+            checkout.replace(path, "before", "after").unwrap();
+            let result = checkout.file(path).unwrap();
+            let mut value = [0; 16];
+            let length = fgetxattr(&result, attr, &mut value[..]).unwrap();
+            assert_eq!(&value[..length], b"keep");
+            assert_eq!(result.metadata().unwrap().mode() & 0o777, 0o640);
+            assert_eq!(checkout.text(path).unwrap(), "after");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
 
         #[test]
         fn dropping_guard_releases_lock_while_an_inherited_descriptor_stays_open() {
@@ -284,7 +362,12 @@ mod unsupported {
         pub(in crate::harness_source) fn skill_paths(&self) -> Result<Vec<PathBuf>> {
             bail!("此平台未支援來源編輯")
         }
-        pub(in crate::harness_source) fn replace(&self, _: &Path, _: &str, _: &str) -> Result<()> {
+        pub(in crate::harness_source) fn replace(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<String>> {
             bail!("此平台未支援來源編輯")
         }
     }

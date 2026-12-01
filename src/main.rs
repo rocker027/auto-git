@@ -3,6 +3,7 @@
 use eframe::egui;
 use note_sync::app_ui::{NoteSyncApp, SystemMenus};
 use note_sync::config::AppConfig;
+use note_sync::note_owner::{NoteHost, NoteOwner, Ownership};
 use note_sync::scheduler::Scheduler;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,9 +14,14 @@ use tray_icon::TrayIconBuilder;
 use note_sync::desktop_shell::{install_cjk_fallback, make_app_menu, make_icon};
 
 fn main() -> eframe::Result {
-    let config = Arc::new(Mutex::new(AppConfig::load().unwrap_or_default()));
+    let app_error = |error: anyhow::Error| eframe::Error::AppCreation(error.into());
+    let owner = match NoteOwner::acquire(NoteHost::Standalone).map_err(app_error)? {
+        Ownership::Acquired(owner) => owner,
+        Ownership::Busy(existing) => return existing.activate().map_err(app_error),
+    };
+    let config = Arc::new(Mutex::new(AppConfig::load().map_err(app_error)?));
     let dirty_editor = Arc::new(AtomicBool::new(false));
-    let scheduler = Scheduler::start(config.clone(), dirty_editor.clone());
+    let scheduler = Scheduler::start_owned(config.clone(), dirty_editor.clone(), owner);
 
     let tray_holder: Rc<RefCell<Option<tray_icon::TrayIcon>>> = Rc::new(RefCell::new(None));
     let tray_c = tray_holder.clone();

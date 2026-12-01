@@ -48,6 +48,8 @@ pub struct Plan {
     pub can_apply: bool,
     pub scope: Scope,
     pub source: PathBuf,
+    release_hash: String,
+    clis: Vec<String>,
     manager: PathBuf,
     state: PathBuf,
 }
@@ -154,10 +156,12 @@ impl Runtime {
             }
             bail!("{reason}");
         }
-        let (hash, can_apply, summary) = preview::summarize(&value)?;
+        let (preview, summary) = preview::summarize(&value)?;
         Ok(Plan {
-            hash,
-            can_apply,
+            hash: preview.plan_hash,
+            release_hash: preview.release_hash,
+            clis: preview.clis,
+            can_apply: !preview.noop,
             summary,
             scope,
             source,
@@ -197,7 +201,7 @@ impl Runtime {
             "無法確認套用結果。{}",
             diagnostic(&result)
         );
-        let verification = self.verify(plan.scope, &plan.source);
+        let verification = self.verify(plan);
         Ok(match verification {
             Ok(message) => Publication {
                 receipt,
@@ -212,10 +216,10 @@ impl Runtime {
         })
     }
 
-    fn verify(&self, scope: Scope, source: &Path) -> Result<String> {
-        match scope {
+    fn verify(&self, plan: &Plan) -> Result<String> {
+        match plan.scope {
             Scope::Instructions => {
-                let result = self.checked(Some(source), scope.commands("plan"))?;
+                let result = self.checked(Some(&plan.source), plan.scope.commands("plan"))?;
                 ensure!(
                     result["noop"].as_bool() == Some(true),
                     "指令預覽仍有待發布變更"
@@ -223,12 +227,12 @@ impl Runtime {
                 Ok("四個 CLI 的指令均已核對，沒有待發布變更。".into())
             }
             Scope::Skills => {
-                let result = self.checked(Some(source), scope.commands("verify"))?;
+                let result = self.checked(Some(&plan.source), plan.scope.commands("verify"))?;
                 ensure!(result["status"] == "healthy", "{}", diagnostic(&result));
                 Ok("技能部署已通過 skills verify。".into())
             }
             Scope::Configuration => {
-                let result = self.checked(Some(source), ["verify"])?;
+                let result = self.checked(Some(&plan.source), ["verify"])?;
                 ensure!(
                     matches!(
                         result["status"].as_str(),
@@ -237,6 +241,18 @@ impl Runtime {
                     "{}",
                     diagnostic(&result)
                 );
+                // Full apply registers this snapshot for instructions and skills.
+                // Read both from this verify response so a later transaction cannot
+                // substitute a different but healthy release.
+                for cli in &plan.clis {
+                    let entry = &result["clis"][cli];
+                    for field in ["release_hash", "skills_release_hash"] {
+                        ensure!(
+                            entry[field].as_str() == Some(&plan.release_hash),
+                            "{cli} 的 {field} 與此次預覽版本不符，請重新整理部署總覽"
+                        );
+                    }
+                }
                 Ok("完整配置已通過部署驗證。".into())
             }
         }

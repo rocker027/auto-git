@@ -106,6 +106,64 @@ fn find_python(home: &Path) -> Result<PathBuf> {
     bail!("找不到 Python 3.11 以上版本，無法執行 harness 管理工具")
 }
 
+fn finder_root(home: &Path, state: &Path) -> Result<PathBuf> {
+    let files = [
+        ".codex/AGENTS.md",
+        ".claude/CLAUDE.md",
+        ".gemini/GEMINI.md",
+        ".cursor/rules/90-harness-profile.mdc",
+    ];
+    let mut last_error = None;
+    for candidate in files
+        .iter()
+        .filter_map(|file| marker(&fs::read_to_string(home.join(file)).ok()?))
+    {
+        match managed_root(&candidate, state) {
+            Ok(root) => return Ok(root),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    let registered = match fs::read(state.join("active.json")) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(last_error.unwrap_or_else(|| {
+                anyhow!(
+                    "找不到本機 harness 部署登記。請先安裝 harness 或設定 HARNESS_DEPLOYMENT_ROOT"
+                )
+            }));
+        }
+        Err(error) => return Err(error).context("無法讀取本機 harness 部署登記"),
+    };
+    let active: Value = serde_json::from_slice(&registered).context("部署登記不是有效的 JSON")?;
+    ensure!(active["schema"] == 1, "無法辨識本機部署登記格式");
+    let clis = active["clis"]
+        .as_object()
+        .context("部署登記缺少 CLI 清單")?;
+    for entry in ["codex", "claude", "antigravity", "cursor"]
+        .iter()
+        .filter_map(|cli| clis.get(*cli))
+    {
+        let root = entry["release"]
+            .as_str()
+            .map(Path::new)
+            .context("部署登記缺少管理工具路徑");
+        match root
+            .and_then(|path| managed_root(path, state))
+            .and_then(|root| {
+                ensure!(
+                    root.file_name().and_then(OsStr::to_str) == entry["release_hash"].as_str(),
+                    "部署登記與發行版本不符"
+                );
+                Ok(root)
+            }) {
+            Ok(root) => return Ok(root),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("找不到現役 CLI 的 harness 部署登記")))
+}
+
 impl Runtime {
     pub fn discover() -> Result<Self> {
         let home = BaseDirs::new()
@@ -113,30 +171,12 @@ impl Runtime {
             .home_dir()
             .canonicalize()?;
         let state = home.join(".local/state/harness/runtime");
-        let root = if let Some(value) =
-            env::var_os("HARNESS_DEPLOYMENT_ROOT").filter(|v| !v.is_empty())
-        {
-            managed_root(Path::new(&value), &state)?
-        } else {
-            let files = [
-                ".codex/AGENTS.md",
-                ".claude/CLAUDE.md",
-                ".gemini/GEMINI.md",
-                ".cursor/rules/90-harness-profile.mdc",
-            ];
-            let mut last_error = None;
-            let root = files
-                .iter()
-                .filter_map(|file| marker(&fs::read_to_string(home.join(file)).ok()?))
-                .find_map(|candidate| match managed_root(&candidate, &state) {
-                    Ok(root) => Some(root),
-                    Err(error) => {
-                        last_error = Some(error);
-                        None
-                    }
-                });
-            root.ok_or_else(|| last_error.unwrap_or_else(|| anyhow!("找不到本機 harness 部署登記。請先安裝 harness 或設定 HARNESS_DEPLOYMENT_ROOT")))?
-        };
+        let root =
+            if let Some(value) = env::var_os("HARNESS_DEPLOYMENT_ROOT").filter(|v| !v.is_empty()) {
+                managed_root(Path::new(&value), &state)?
+            } else {
+                finder_root(&home, &state)?
+            };
         let python = find_python(&home)?;
         Ok(Self {
             root,
@@ -183,5 +223,31 @@ mod tests {
         let checkout = tmp.path().join("repo");
         fs::create_dir(&checkout).unwrap();
         assert!(managed_root(&checkout, &state).is_err());
+    }
+
+    #[test]
+    fn finder_reads_a_custom_installation_from_verified_active_registrations() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path().canonicalize()?;
+        let state = home.join("state");
+        let hash = "b".repeat(64);
+        let root = state.join("releases").join(&hash);
+        fs::create_dir_all(root.join("tools"))?;
+        fs::write(root.join("tools/harness.py"), "# fixture")?;
+        fs::write(
+            root.join("release.json"),
+            serde_json::to_vec(&serde_json::json!({"hash":hash}))?,
+        )?;
+        let registry = serde_json::json!({"schema":1,"clis":{"codex":{"instruction":home.join("custom/entry.txt"),"release":root,"release_hash":hash}}});
+        fs::write(state.join("active.json"), serde_json::to_vec(&registry)?)?;
+        assert_eq!(finder_root(&home, &state)?, root);
+        let mut mismatched = registry.clone();
+        mismatched["clis"]["codex"]["release_hash"] = Value::String("c".repeat(64));
+        fs::write(state.join("active.json"), serde_json::to_vec(&mismatched)?)?;
+        assert!(finder_root(&home, &state).is_err());
+        fs::write(state.join("active.json"), serde_json::to_vec(&registry)?)?;
+        fs::write(root.join("release.json"), b"{}")?;
+        assert!(finder_root(&home, &state).is_err());
+        Ok(())
     }
 }

@@ -10,7 +10,7 @@ case "${1:-}" in
   --notes) APP_NAME="Note Sync"; EXECUTABLE="note_sync"; BUNDLE_ID="app.notesync.note-sync" ;;
   *) echo "Usage: $0 [--notes]" >&2; exit 2 ;;
 esac
-DIST="${ROOT}/dist"
+DIST="${PACKAGE_DIST_DIR:-${ROOT}/dist}"
 APP="${DIST}/${APP_NAME}.app"
 ICON_SRC="${ROOT}/assets/icon/icon-1024.png"
 ICONSET="${DIST}/AppIcon.iconset"
@@ -22,8 +22,8 @@ if [[ ! -f "${ICON_SRC}" ]]; then
 fi
 
 echo "==> cargo build --release"
+cd "${ROOT}"
 (
-  cd "${ROOT}"
   # rust-objcopy loads the toolchain's LLVM when stripping the macOS binary.
   export DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_FALLBACK_LIBRARY_PATH:+:${DYLD_FALLBACK_LIBRARY_PATH}}"
   cargo build --locked --release --bin "${EXECUTABLE}"
@@ -66,6 +66,8 @@ cat > "${APP}/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
+  <key>HarnessNotesOwnershipProtocol</key>
+  <true/>
   <key>CFBundleDisplayName</key>
   <string>${APP_NAME}</string>
   <key>CFBundleExecutable</key>

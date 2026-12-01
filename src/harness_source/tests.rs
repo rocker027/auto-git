@@ -60,6 +60,37 @@ fn lists_and_edits_only_profile_references_and_real_skills() {
 }
 
 #[test]
+fn existing_non_markdown_references_do_not_block_the_checkout() {
+    let tmp = setup();
+    let root = tmp.path();
+    let profile = ORIGINAL.replace(
+        "\"ai_guide/profiles/core.md\"",
+        "\"ai_guide/profiles/core.mdc\", \"tools/harness.py\"",
+    );
+    fs::write(root.join(PROFILE), &profile).unwrap();
+    fs::write(root.join("ai_guide/profiles/core.mdc"), "rule").unwrap();
+    fs::write(root.join("ai_guide/profiles/next.txt"), "next").unwrap();
+    let source = Source::open(root).unwrap();
+    let docs = source.documents().unwrap();
+    assert_eq!(docs.len(), 3);
+    assert_eq!(source.read(&docs[1]).unwrap(), "rule");
+    source.save(&docs[1], "rule", "updated").unwrap();
+    assert!(source
+        .read(&Document {
+            relative: "tools/harness.py".into(),
+            kind: DocumentKind::Instruction
+        })
+        .is_err());
+    let updated = profile.replace("core.mdc\"", "core.mdc\", \"ai_guide/profiles/next.txt\"");
+    source.save(&docs[0], &profile, &updated).unwrap();
+    assert!(source
+        .documents()
+        .unwrap()
+        .iter()
+        .any(|doc| doc.relative.ends_with("next.txt")));
+}
+
+#[test]
 fn profile_preserves_input_format_and_limits_changes_to_instruction_lists() {
     let tmp = setup();
     let source = Source::open(tmp.path()).unwrap();

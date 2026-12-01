@@ -1,13 +1,18 @@
 //! Desktop workspace for inspecting the deployment and editing its source checkout.
 
 mod forms;
+mod hub;
+#[cfg(test)]
+mod hub_flow_test;
+
+use hub::HubWorkspace;
 #[cfg(test)]
 mod tests;
 mod views;
 
 use crate::harness_prefs;
 use crate::harness_runtime::{Identity, Plan, Publication, Runtime, Scope};
-use crate::harness_source::{Document, DocumentKind, Source};
+use crate::harness_source::{Document, DocumentKind, SkillRouting, Source};
 use anyhow::{Context, Result};
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -19,10 +24,12 @@ enum Page {
     Overview,
     Editor,
     Publish,
+    Hub,
 }
 
 struct Draft {
     doc: Document,
+    skill_routing: Option<SkillRouting>,
     original: String,
     text: String,
 }
@@ -60,7 +67,10 @@ enum Outcome {
     Workspace(Workspace),
     Cancelled,
     Document(Draft),
-    Saved(Result<Vec<Document>>),
+    Saved {
+        documents: Result<Vec<Document>>,
+        notice: Option<String>,
+    },
     Preview(Plan),
     Published {
         scope: Scope,
@@ -85,9 +95,10 @@ enum Confirmation {
     Rollback(Scope, PathBuf),
 }
 
-/// The Harness workspace has its own lifetime and never starts the note backup scheduler.
+/// Harness configuration and the shared SDLC notes workspace in one window.
 pub struct HarnessApp {
     page: Page,
+    hub: HubWorkspace,
     runtime: Option<Runtime>,
     identity: Option<Identity>,
     identity_error: Option<String>,
@@ -117,6 +128,7 @@ impl HarnessApp {
                 .map(|dirs| dirs.home_dir().join("Documents/code/ai_coding_labs"))
         });
         let mut app = Self::empty(candidate.as_deref());
+        app.hub = HubWorkspace::connect();
         if let Some((scope, path)) = harness_prefs::last_receipt() {
             app.receipt_scope = scope;
             app.receipt = path.display().to_string();
@@ -137,6 +149,7 @@ impl HarnessApp {
     fn empty(candidate: Option<&Path>) -> Self {
         Self {
             page: Page::Overview,
+            hub: HubWorkspace::Inactive,
             runtime: None,
             identity: None,
             identity_error: None,
@@ -164,6 +177,38 @@ impl HarnessApp {
 
     pub fn should_hold_window(&self) -> bool {
         self.busy() || self.dirty()
+    }
+
+    pub fn exit_busy(&self) -> bool {
+        self.busy() || self.hub.notes().is_some_and(|notes| notes.backup_active())
+    }
+
+    pub fn should_hold_exit(&self) -> bool {
+        self.exit_busy()
+            || self.dirty()
+            || self
+                .hub
+                .notes()
+                .is_some_and(|notes| notes.has_unsaved_note())
+    }
+
+    pub fn save_note_before_leaving(&mut self) -> bool {
+        self.hub
+            .notes_mut()
+            .is_none_or(|notes| notes.leave_embedded())
+    }
+
+    pub fn discard_for_exit(&mut self) {
+        if let Some(notes) = self.hub.notes_mut() {
+            notes.discard_unsaved_note();
+        }
+        self.discard_draft();
+    }
+
+    pub fn finish_notes(&mut self) {
+        if let Some(notes) = self.hub.notes_mut() {
+            notes.finish_embedded();
+        }
     }
 
     /// Called after the user explicitly chooses to discard local edits.
@@ -269,7 +314,7 @@ impl HarnessApp {
                 self.reset_editor_state();
                 self.draft = Some(draft);
             }
-            Outcome::Saved(documents) => self.saved(documents),
+            Outcome::Saved { documents, notice } => self.saved(documents, notice),
             Outcome::Preview(plan) => self.plan = Some(plan),
             Outcome::Published {
                 scope,
@@ -389,8 +434,12 @@ impl HarnessApp {
         };
         self.submit(ctx, "正在讀取設定檔", move || {
             let text = source.read(&doc)?;
+            let skill_routing = (doc.kind == DocumentKind::Skill)
+                .then(|| source.skill_routing())
+                .transpose()?;
             Ok(Outcome::Document(Draft {
                 doc,
+                skill_routing,
                 original: text.clone(),
                 text,
             }))
@@ -405,32 +454,45 @@ impl HarnessApp {
             return;
         };
         let (source, doc) = (workspace.source.clone(), draft.doc.clone());
+        let skill_routing = draft.skill_routing;
         let (original, text) = (draft.original.clone(), draft.text.clone());
         self.plan = None;
         self.submit(ctx, "正在儲存設定", move || {
-            source.save(&doc, &original, &text)?;
-            Ok(Outcome::Saved(source.documents()))
+            if let Some(routing) = skill_routing {
+                anyhow::ensure!(
+                    source.skill_routing()? == routing,
+                    "來源的技能路由設定已變更。請先複製草稿，再重新讀取檔案。"
+                );
+            }
+            let notice = source.save_with_notice(&doc, &original, &text)?;
+            Ok(Outcome::Saved {
+                documents: source.documents(),
+                notice,
+            })
         });
     }
 
-    fn saved(&mut self, documents: Result<Vec<Document>>) {
+    fn saved(&mut self, documents: Result<Vec<Document>>, notice: Option<String>) {
         if let Some(draft) = &mut self.draft {
             draft.original.clone_from(&draft.text);
             self.scope = scope_for(draft.doc.kind);
         }
         self.plan = None;
+        let mut message = String::from("已儲存到來源目錄，尚未發布到本機 CLI。");
+        if let Some(notice) = notice.as_deref() {
+            message.push('\n');
+            message.push_str(notice);
+        }
+        let warning = notice.is_some() || documents.is_err();
         match documents {
             Ok(list) => {
                 if let Some(ws) = &mut self.workspace {
                     ws.documents = list;
                 }
-                self.set_notice("已儲存到來源目錄，尚未發布到本機 CLI。", false);
             }
-            Err(err) => self.set_notice(
-                format!("已寫入檔案。請檢查設定後重新載入清單。\n{err:#}"),
-                true,
-            ),
+            Err(err) => message.push_str(&format!("\n請檢查設定後重新載入清單。\n{err:#}")),
         }
+        self.set_notice(message, warning);
     }
 
     fn preview(&mut self, ctx: &egui::Context) {

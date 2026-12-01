@@ -6,21 +6,23 @@ use egui::{Button, RichText, ScrollArea, TextEdit, Ui};
 
 impl HarnessApp {
     pub(super) fn show(&mut self, ctx: &egui::Context) {
-        if self.page == Page::Editor {
-            ctx.input(|input| {
-                for event in &input.events {
-                    match event {
-                        egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
-                            self.composing = !text.is_empty()
-                        }
-                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
-                            self.composing = false
-                        }
-                        _ => (),
+        self.hub.poll(ctx);
+        let current = self.page;
+        let mut selected = current;
+        ctx.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit(text))
+                        if self.page == Page::Editor =>
+                    {
+                        self.composing = !text.is_empty()
                     }
+                    egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
+                    | egui::Event::WindowFocused(false) => self.composing = false,
+                    _ => (),
                 }
-            });
-        }
+            }
+        });
         if self.confirm.is_none()
             && self.page == Page::Editor
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
@@ -30,28 +32,41 @@ impl HarnessApp {
         egui::TopBottomPanel::top("workspace-tabs").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.page, Page::Overview, "部署總覽");
-                ui.selectable_value(&mut self.page, Page::Editor, "設定編輯");
-                ui.selectable_value(&mut self.page, Page::Publish, "本機發布");
+                ui.selectable_value(&mut selected, Page::Overview, "部署總覽");
+                ui.selectable_value(&mut selected, Page::Editor, "設定編輯");
+                ui.selectable_value(&mut selected, Page::Publish, "本機發布");
+                ui.selectable_value(&mut selected, Page::Hub, "SDLC Hub");
             });
             ui.add_space(4.0);
         });
 
-        self.status_bar(ctx);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 9.0;
-            ScrollArea::vertical()
-                .id_salt(("workspace-page", self.page as u8))
-                .auto_shrink([false, false])
-                .show(ui, |ui| match self.page {
-                    Page::Overview => self.overview(ui),
-                    Page::Editor => self.editor(ui),
-                    Page::Publish => self.publication(ui),
-                });
-        });
+        if self.page != Page::Editor {
+            self.composing = false;
+        }
+        if self.page == Page::Hub {
+            self.hub.show(ctx);
+        } else {
+            self.status_bar(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 9.0;
+                ScrollArea::vertical()
+                    .id_salt(("workspace-page", self.page as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.page {
+                        Page::Overview => self.overview(ui),
+                        Page::Editor => self.editor(ui),
+                        Page::Publish => self.publication(ui),
+                        Page::Hub => unreachable!(),
+                    });
+            });
+        }
         // Apply all text and input-method events in this frame before taking the save snapshot.
         if std::mem::take(&mut self.save_requested) {
             self.save(ctx);
+        }
+        if selected != current && (current != Page::Hub || self.save_note_before_leaving()) {
+            self.page = selected;
+            ctx.request_repaint();
         }
         self.confirmation(ctx);
     }
@@ -195,12 +210,18 @@ impl HarnessApp {
         let help = match draft.doc.kind {
             DocumentKind::Profile => "可調整各角色的 instructions 清單，路徑從來源目錄起算。",
             DocumentKind::Instruction => "編輯共用或角色指令。",
-            DocumentKind::Skill => "技能的發布對象由檔頭 metadata.harness_roles 決定。",
+            DocumentKind::Skill => match draft.skill_routing {
+                Some(SkillRouting::Metadata) => "技能的發布對象由檔頭 metadata.harness_roles 決定。",
+                Some(SkillRouting::Profile) => "此來源由 profiles/harness.json 的 core_skills、角色技能清單與分類決定發布對象。可在下方編輯技能原始檔。",
+                _ => "此來源的 skill_routing 設定無法辨識。可在下方編輯技能原始檔。",
+            },
         };
         secondary_label(ui, help);
         self.editor_actions(ui);
         let Some(draft) = &self.draft else { return };
-        if draft.doc.kind != DocumentKind::Instruction {
+        if draft.doc.kind == DocumentKind::Profile
+            || draft.skill_routing == Some(SkillRouting::Metadata)
+        {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.raw_editor, false, "設定表單");
                 ui.selectable_value(&mut self.raw_editor, true, "原始檔");

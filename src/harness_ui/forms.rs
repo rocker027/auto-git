@@ -96,6 +96,7 @@ enum Edit {
 
 fn profile_form(ui: &mut Ui, text: &mut String) -> Option<bool> {
     let lists = profile_lists(text)?;
+    let mut pending = None;
     for (name, list) in lists {
         let mut edit = None;
         ui.push_id(&name, |ui| {
@@ -109,7 +110,7 @@ fn profile_form(ui: &mut Ui, text: &mut String) -> Option<bool> {
                             .add(
                                 egui::TextEdit::singleline(&mut value)
                                     .desired_width(width)
-                                    .hint_text("來源內的 Markdown 相對路徑"),
+                                    .hint_text("來源內的指令檔相對路徑"),
                             )
                             .changed()
                         {
@@ -140,10 +141,13 @@ fn profile_form(ui: &mut Ui, text: &mut String) -> Option<bool> {
             }
             ui.add_space(8.0);
         });
-        if let Some(edit) = edit {
-            list.apply(text, edit);
-            return Some(true);
+        if pending.is_none() {
+            pending = edit.map(|edit| (list, edit));
         }
+    }
+    if let Some((list, edit)) = pending {
+        list.apply(text, edit);
+        return Some(true);
     }
     Some(false)
 }
@@ -462,6 +466,50 @@ mod tests {
             .unwrap()
             .1;
         list.apply(text, edit);
+    }
+
+    #[test]
+    fn editing_one_role_keeps_later_roles_visible_in_that_frame() {
+        let ctx = egui::Context::default();
+        let mut text =
+            r#"{"roles":{"coding":{"instructions":["a.md"]},"research":{"instructions":[]}}}"#
+                .to_owned();
+        let mut render = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    profile_form(ui, &mut text);
+                });
+            })
+        };
+        let initial = render(vec![]);
+        let pos = initial
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "a.md" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(vec![
+            egui::Event::PointerMoved(pos),
+            click(true),
+            click(false),
+        ]);
+        let edited = render(vec![egui::Event::Text("X".into())]);
+        assert!(text.contains('X'));
+        assert!(edited.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == "research 角色指令")));
     }
 
     #[test]

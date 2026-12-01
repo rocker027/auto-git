@@ -17,6 +17,13 @@ pub enum DocumentKind {
     Skill,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkillRouting {
+    Profile,
+    Metadata,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     pub relative: PathBuf,
@@ -67,7 +74,11 @@ impl Source {
             relative: PROFILE.into(),
             kind: DocumentKind::Profile,
         }];
-        for relative in self.instruction_paths()? {
+        for relative in self
+            .instruction_paths()?
+            .into_iter()
+            .filter(|p| editable_instruction(p))
+        {
             docs.push(Document {
                 relative,
                 kind: DocumentKind::Instruction,
@@ -88,6 +99,16 @@ impl Source {
     }
 
     pub fn save(&self, doc: &Document, original: &str, updated: &str) -> Result<()> {
+        self.save_with_notice(doc, original, updated).map(|_| ())
+    }
+
+    /// A successful write may include the location of a retained external version.
+    pub fn save_with_notice(
+        &self,
+        doc: &Document,
+        original: &str,
+        updated: &str,
+    ) -> Result<Option<String>> {
         // Serialize independent app instances before checking the current profile and file.
         let _lock = self.checkout.lock()?;
         self.check_document(doc)?;
@@ -101,18 +122,31 @@ impl Source {
         self.checkout.check_source(&self.root)?;
         let allowed = match doc.kind {
             DocumentKind::Profile => doc.relative == Path::new(PROFILE),
-            DocumentKind::Instruction => self.instruction_paths()?.contains(&doc.relative),
+            DocumentKind::Instruction => {
+                editable_instruction(&doc.relative)
+                    && self.instruction_paths()?.contains(&doc.relative)
+            }
             DocumentKind::Skill => is_skill_path(&doc.relative),
         };
         ensure!(allowed, "此檔案不屬於所選來源的可編輯設定");
         Ok(())
     }
 
-    fn instruction_paths(&self) -> Result<BTreeSet<PathBuf>> {
+    fn profile(&self) -> Result<Value> {
         let raw = self.checkout.text(Path::new(PROFILE))?;
-        let mut profile: Value =
-            serde_json::from_str(&raw).context("無法解析 profiles/harness.json")?;
-        take_instructions(&mut profile, |_| Ok(()))
+        serde_json::from_str(&raw).context("無法解析 profiles/harness.json")
+    }
+
+    pub(crate) fn skill_routing(&self) -> Result<SkillRouting> {
+        Ok(match &self.profile()?["skill_routing"] {
+            Value::Null => SkillRouting::Profile,
+            Value::String(mode) if mode == "metadata" => SkillRouting::Metadata,
+            _ => SkillRouting::Unknown,
+        })
+    }
+
+    fn instruction_paths(&self) -> Result<BTreeSet<PathBuf>> {
+        take_instructions(&mut self.profile()?, |_| Ok(()))
     }
 
     fn validate_profile_edit(&self, original: &str, updated: &str) -> Result<()> {
@@ -120,17 +154,27 @@ impl Source {
         let mut after: Value =
             serde_json::from_str(updated).context("修改後的 profile JSON 無效")?;
         let previous = take_instructions(&mut before, |_| Ok(()))?;
-        let paths = take_instructions(&mut after, |path| self.checkout.check_spelling(path))?;
+        let paths = take_instructions(&mut after, |path| {
+            if editable_instruction(path) {
+                self.checkout.check_spelling(path)?;
+            }
+            Ok(())
+        })?;
         ensure!(
             before == after,
             "這個編輯器只支援變更既有角色的 instructions 清單"
         );
         for path in paths.difference(&previous) {
+            ensure!(
+                editable_instruction(path),
+                "請選擇 .md、.mdc 或 .txt 指令檔：{}",
+                path.display()
+            );
             validate_new_instruction(self.root(), path)?;
         }
-        for path in paths {
+        for path in paths.iter().filter(|p| editable_instruction(p)) {
             self.checkout
-                .file(&path)
+                .file(path)
                 .with_context(|| format!("指令檔必須存在於此來源內：{}", path.display()))?;
         }
         Ok(())
@@ -187,6 +231,15 @@ fn validate_new_instruction(root: &Path, path: &Path) -> Result<()> {
     }
 }
 
+fn editable_instruction(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("md" | "mdc" | "txt")
+    ) && path.components().all(
+        |part| matches!(part, Component::Normal(name) if !name.to_string_lossy().starts_with('.')),
+    )
+}
+
 fn take_instructions(
     profile: &mut Value,
     validate_path: impl Fn(&Path) -> Result<()>,
@@ -207,9 +260,12 @@ fn take_instructions(
         for item in items {
             let path = Path::new(item.as_str().context("指令檔路徑必須是字串")?);
             ensure!(
-                path.extension().is_some_and(|ext| ext == "md")
-                    && path.components().all(|part| matches!(part, Component::Normal(name) if !name.to_string_lossy().starts_with('.'))),
-                "此編輯器只支援來源內的 Markdown 指令檔：{}", path.display()
+                !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_))),
+                "指令檔必須是來源內的相對路徑：{}",
+                path.display()
             );
             validate_path(path)?;
             paths.insert(path.to_owned());

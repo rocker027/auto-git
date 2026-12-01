@@ -102,6 +102,115 @@ fn opening_a_skill_selects_skill_publication_and_releases_no_job() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn saved_draft_reports_recovery_path_when_an_external_writer_keeps_the_file_open() {
+    use std::io::Write;
+
+    let (tmp, mut app) = fixture();
+    let ctx = egui::Context::default();
+    let path = tmp.path().join("core.md");
+    app.read_doc(
+        &ctx,
+        Document {
+            relative: "core.md".into(),
+            kind: DocumentKind::Instruction,
+        },
+    );
+    wait_for_result(&mut app);
+    let mut external = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    app.draft.as_mut().unwrap().text = "本次儲存".into();
+    app.save(&ctx);
+    wait_for_result(&mut app);
+
+    assert!(!app.dirty());
+    assert_eq!(fs::read_to_string(path).unwrap(), "本次儲存");
+    let retained = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "bak"))
+        .unwrap();
+    assert!(app
+        .notice
+        .as_ref()
+        .unwrap()
+        .text
+        .contains(retained.file_name().unwrap().to_str().unwrap()));
+    external.write_all(b" from editor").unwrap();
+    drop(external);
+    assert_eq!(
+        fs::read_to_string(retained).unwrap(),
+        "Original from editor"
+    );
+}
+
+#[test]
+fn skill_editor_shows_only_the_active_routing_controls() {
+    let (tmp, mut app) = fixture();
+    let ctx = egui::Context::default();
+    let doc = Document {
+        relative: "skills/demo/SKILL.md".into(),
+        kind: DocumentKind::Skill,
+    };
+    app.page = Page::Editor;
+    let profile_path = tmp.path().join("profiles/harness.json");
+    for (mode, expected_help, shows_role) in [
+        (None, "core_skills", false),
+        (Some("metadata"), "metadata.harness_roles", true),
+        (Some("future"), "無法辨識", false),
+    ] {
+        let mut profile = serde_json::json!({"roles":{"coding":{"instructions":["core.md"]}}});
+        if let Some(mode) = mode {
+            profile["skill_routing"] = mode.into();
+        }
+        fs::write(&profile_path, profile.to_string()).unwrap();
+        app.read_doc(&ctx, doc.clone());
+        wait_for_result(&mut app);
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        let has = |label: &str| {
+            output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text.contains(label)))
+        };
+        assert!(has(expected_help));
+        assert_eq!(has("開發（coding）"), shows_role);
+        assert_eq!(has("設定表單"), shows_role);
+    }
+}
+
+#[test]
+fn ime_end_on_another_page_allows_saving_on_return() {
+    let (tmp, mut app) = fixture();
+    let ctx = egui::Context::default();
+    app.read_doc(
+        &ctx,
+        Document {
+            relative: "core.md".into(),
+            kind: DocumentKind::Instruction,
+        },
+    );
+    wait_for_result(&mut app);
+    app.page = Page::Editor;
+    app.draft.as_mut().unwrap().text = "修改".into();
+    let input = |event| egui::RawInput {
+        events: vec![egui::Event::Ime(event)],
+        ..Default::default()
+    };
+    let _ = ctx.run(input(egui::ImeEvent::Preedit("注".into())), |ctx| {
+        app.show(ctx)
+    });
+    assert!(app.composing);
+    app.save(&ctx);
+    assert!(!app.busy());
+    app.page = Page::Overview;
+    let _ = ctx.run(input(egui::ImeEvent::Disabled), |ctx| app.show(ctx));
+    app.page = Page::Editor;
+    app.save(&ctx);
+    wait_for_result(&mut app);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("core.md")).unwrap(),
+        "修改"
+    );
+}
+
+#[test]
 fn version_overview_renders_without_a_source() {
     let mut app = HarnessApp::empty(None);
     app.identity = Some(Identity {

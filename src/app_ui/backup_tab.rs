@@ -59,15 +59,15 @@ impl NoteSyncApp {
 
     /// Off by default: pushing sends the notes to another machine.
     fn set_auto_push(&mut self, is_on: bool) {
-        self.update_config(|cfg| cfg.auto_push = is_on);
-        if is_on && !self.scheduler.is_paused() {
+        if self.update_config(|cfg| cfg.auto_push = is_on) && is_on && !self.scheduler.is_paused() {
             self.scheduler.request_now();
         }
     }
 
     fn show_backup_now(&mut self, ui: &mut egui::Ui) {
-        let can_back_up =
-            !self.editor_dirty() && !self.scheduler.is_running() && !self.folders().is_empty();
+        let can_back_up = !self.has_unsaved_note()
+            && !self.scheduler.is_running()
+            && !self.folders().is_empty();
         let button =
             widgets::primary_button("立即備份", 15.0).min_size(egui::vec2(ui.available_width(), TOUCH));
         if widgets::add_primary_button(ui, can_back_up, button).clicked() {

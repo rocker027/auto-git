@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::git_ops::{self, CommitOutcome};
 use crate::git_push::{self, PushOutcome, PUSH_TIMEOUT};
+use crate::note_owner::NoteOwner;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,13 +39,14 @@ pub struct BackupReport {
 #[derive(Debug, Default)]
 struct SchedulerState {
     report: Option<BackupReport>,
+    blocker: Option<String>,
     is_running: bool,
     is_pushing: bool,
 }
 
 /// What one run reads from the config.
 struct RunSettings {
-    interval: Duration,
+    shared_profile: bool,
     folders: Vec<PathBuf>,
     git: PathBuf,
     skip_if_staged: bool,
@@ -54,6 +56,7 @@ struct RunSettings {
 /// Background thread that commits every watched folder on an interval,
 /// or right away when asked. It never runs while the editor has unsaved text.
 pub struct Scheduler {
+    shared_profile: bool,
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     run_now: Arc<AtomicBool>,
@@ -62,6 +65,7 @@ pub struct Scheduler {
 }
 
 struct Shared {
+    owner: Option<NoteOwner>,
     config: Arc<Mutex<AppConfig>>,
     dirty_editor: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -72,11 +76,29 @@ struct Shared {
 
 impl Scheduler {
     pub fn start(config: Arc<Mutex<AppConfig>>, dirty_editor: Arc<AtomicBool>) -> Self {
+        Self::spawn(config, dirty_editor, None)
+    }
+
+    pub fn start_owned(
+        config: Arc<Mutex<AppConfig>>,
+        dirty_editor: Arc<AtomicBool>,
+        owner: NoteOwner,
+    ) -> Self {
+        Self::spawn(config, dirty_editor, Some(owner))
+    }
+
+    fn spawn(
+        config: Arc<Mutex<AppConfig>>,
+        dirty_editor: Arc<AtomicBool>,
+        owner: Option<NoteOwner>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
         let run_now = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(SchedulerState::default()));
+        let shared_profile = owner.is_some();
         let shared = Shared {
+            owner,
             config,
             dirty_editor,
             stop: stop.clone(),
@@ -84,8 +106,10 @@ impl Scheduler {
             run_now: run_now.clone(),
             state: state.clone(),
         };
+        // The worker retains ownership until its final Git operation returns.
         let handle = thread::spawn(move || run_loop(shared));
         Self {
+            shared_profile,
             stop,
             pause,
             run_now,
@@ -121,7 +145,24 @@ impl Scheduler {
         self.state.lock().ok().and_then(|s| s.report.clone())
     }
 
+    pub fn backup_blocker(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|s| s.blocker.clone())
+    }
+
+    pub fn config_for_update(&self, current: &AppConfig) -> anyhow::Result<AppConfig> {
+        if self.shared_profile {
+            NoteOwner::check_legacy()?;
+            AppConfig::load()
+        } else {
+            Ok(current.clone())
+        }
+    }
+
     pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -136,9 +177,13 @@ impl Drop for Scheduler {
 }
 
 fn run_loop(shared: Shared) {
-    let mut last_run = Instant::now() - Duration::from_secs(3600);
+    let mut last_attempt: Option<Instant> = None;
+    let mut retry_blocked = false;
     while !shared.stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(500));
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
         if shared.dirty_editor.load(Ordering::Relaxed) {
             continue;
         }
@@ -147,15 +192,47 @@ fn run_loop(shared: Shared) {
         if shared.pause.load(Ordering::Relaxed) && !wanted_now {
             continue;
         }
-        let Some(settings) = read_config(&shared.config) else {
-            shared.run_now.fetch_or(wanted_now, Ordering::Relaxed);
-            continue;
+        let Ok(mut config) = shared.config.lock() else { break };
+        let interval = if retry_blocked {
+            Duration::from_secs(5)
+        } else {
+            config.check_interval()
         };
-        if !wanted_now && last_run.elapsed() < settings.interval {
+        if !wanted_now && last_attempt.is_some_and(|last| last.elapsed() < interval) {
             continue;
         }
-        last_run = Instant::now();
-        run_backup(&shared.state, &settings, &|folder| is_push_wanted(&shared.config, folder));
+        if shared.owner.is_some() {
+            // An older standalone app may have opened or changed settings between runs.
+            match NoteOwner::check_legacy().and_then(|()| AppConfig::load()) {
+                Ok(latest) => *config = latest,
+                Err(err) => {
+                    last_attempt = Some(Instant::now());
+                    retry_blocked = true;
+                    if let Ok(mut state) = shared.state.lock() {
+                        state.blocker = Some(format!("{err:#}"));
+                    }
+                    continue;
+                }
+            }
+        }
+        let settings = RunSettings {
+            shared_profile: shared.owner.is_some(),
+            folders: config.folders.clone(),
+            git: config.git_path.clone(),
+            skip_if_staged: config.skip_if_staged,
+            auto_push: config.auto_push,
+        };
+        drop(config);
+        if shared.stop.load(Ordering::Relaxed) || shared.dirty_editor.load(Ordering::Relaxed) {
+            shared.run_now.fetch_or(wanted_now, Ordering::Relaxed);
+            continue;
+        }
+        last_attempt = Some(Instant::now());
+        retry_blocked = false;
+        run_backup(&shared.state, &settings, &|folder| {
+            (shared.owner.is_none() || NoteOwner::check_legacy().is_ok())
+                && is_push_wanted(&shared.config, folder)
+        });
     }
 }
 
@@ -176,7 +253,12 @@ fn run_backup(
     is_push_wanted: &dyn Fn(&Path) -> bool,
 ) {
     set_running(state, true);
-    let report = back_up_folders(&settings.git, &settings.folders, settings.skip_if_staged);
+    let report = checked_backups(&settings.git, &settings.folders, settings.skip_if_staged, || {
+        if settings.shared_profile {
+            NoteOwner::check_legacy()?;
+        }
+        Ok(())
+    });
     let to_push = if settings.auto_push { pushable_folders(&report) } else { Vec::new() };
     if let Ok(mut st) = state.lock() {
         st.report = Some(report);
@@ -195,28 +277,33 @@ fn run_backup(
     }
 }
 
-fn read_config(config: &Mutex<AppConfig>) -> Option<RunSettings> {
-    let cfg = config.lock().ok()?;
-    Some(RunSettings {
-        interval: cfg.check_interval(),
-        folders: cfg.folders.clone(),
-        git: cfg.git_path.clone(),
-        skip_if_staged: cfg.skip_if_staged,
-        auto_push: cfg.auto_push,
-    })
-}
-
 fn set_running(state: &Mutex<SchedulerState>, running: bool) {
     if let Ok(mut st) = state.lock() {
+        st.blocker = None;
         st.is_running = running;
     }
 }
 
 pub fn back_up_folders(git: &Path, folders: &[PathBuf], skip_if_staged: bool) -> BackupReport {
+    checked_backups(git, folders, skip_if_staged, || Ok(()))
+}
+
+fn checked_backups(
+    git: &Path,
+    folders: &[PathBuf],
+    skip_if_staged: bool,
+    mut can_commit: impl FnMut() -> anyhow::Result<()>,
+) -> BackupReport {
     let started_at = SystemTime::now();
     let results: Vec<(PathBuf, FolderBackup)> = folders
         .iter()
-        .map(|folder| (folder.clone(), back_up_folder(git, folder, skip_if_staged)))
+        .map(|folder| {
+            let result = match can_commit() {
+                Ok(()) => back_up_folder(git, folder, skip_if_staged),
+                Err(error) => FolderBackup::Failed(format!("{error:#}")),
+            };
+            (folder.clone(), result)
+        })
         .collect();
     let last_commit_at = results
         .iter()
@@ -337,6 +424,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_legacy_app_starting_between_folders_leaves_the_next_folder_untouched() {
+        let temp = tempdir().unwrap();
+        let folders = [temp.path().join("one"), temp.path().join("two")];
+        for folder in &folders {
+            fs::create_dir(folder).unwrap();
+            new_repo(folder);
+            fs::write(folder.join("note.md"), "pending").unwrap();
+        }
+        let mut checked = 0;
+        let report = checked_backups(Path::new("git"), &folders, true, || {
+            checked += 1;
+            anyhow::ensure!(checked == 1, "舊版正在執行");
+            Ok(())
+        });
+        assert!(matches!(
+            report.folders[0].1,
+            FolderBackup::Done(CommitOutcome::Committed { .. })
+        ));
+        assert!(matches!(
+            &report.folders[1].1, FolderBackup::Failed(message) if message == "舊版正在執行"
+        ));
+        let status = git_ops::run_git(Path::new("git"), &folders[1], &["status", "--porcelain"])
+            .unwrap();
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "?? note.md");
+    }
+
     /// A bare remote and a repo that tracks it, with one pushed commit.
     fn repo_with_remote(dir: &Path) -> (PathBuf, PathBuf) {
         let remote = dir.join("remote.git");
@@ -362,7 +477,7 @@ mod tests {
 
     fn settings(folders: Vec<PathBuf>, auto_push: bool) -> RunSettings {
         RunSettings {
-            interval: Duration::from_secs(300),
+            shared_profile: false,
             folders,
             git: PathBuf::from("git"),
             skip_if_staged: true,

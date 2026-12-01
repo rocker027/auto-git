@@ -61,6 +61,9 @@ impl NoteSyncApp {
     }
 
     fn status_line(&self) -> StatusLine {
+        if let Some(reason) = self.scheduler.backup_blocker() {
+            return StatusLine { tone: Tone::Problem, text: reason, detail: None };
+        }
         let report = self.scheduler.last_report();
         let state = BackupState {
             report: report.as_ref(),
@@ -78,6 +81,7 @@ impl NoteSyncApp {
         if show_status_link(ui, line) {
             self.tab = Tab::Backup;
         }
+        self.show_add_hub(ui);
         self.show_folder_error(ui);
         egui::ScrollArea::vertical()
             // Its own id: the backup tab must not share a scroll position with this list.

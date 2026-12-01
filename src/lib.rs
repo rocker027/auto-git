@@ -14,6 +14,7 @@ pub mod harness_ui;
 pub mod history;
 pub mod history_view;
 pub mod labels;
+pub mod note_owner;
 pub mod notes;
 pub mod platform;
 pub mod push_status;
