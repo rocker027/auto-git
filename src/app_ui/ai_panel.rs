@@ -34,7 +34,7 @@ impl NoteSyncApp {
             .map(|dirs| dirs.home_dir().to_path_buf())
             .unwrap_or_default();
         self.ai
-            .start(git, problem, crate::harness_runtime::command_path(&home));
+            .start(git, problem, crate::tool_path::command_path(&home));
     }
 
     /// Under the sidebar's problem banner; the answer opens in the backup tab.
@@ -247,7 +247,7 @@ mod tests {
         assist.start(
             "git".into(),
             problem,
-            crate::harness_runtime::command_path(&home),
+            crate::tool_path::command_path(&home),
         );
         while assist.is_busy() {
             std::thread::sleep(Duration::from_millis(200));

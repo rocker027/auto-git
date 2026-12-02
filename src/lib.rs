@@ -24,6 +24,7 @@ pub mod scheduler;
 pub mod status;
 pub mod tab_bar;
 pub mod theme;
+pub mod tool_path;
 pub mod tray_status;
 pub mod widgets;
 pub mod window_life;

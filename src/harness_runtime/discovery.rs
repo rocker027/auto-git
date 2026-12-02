@@ -50,29 +50,8 @@ fn managed_root(candidate: &Path, state: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn tool_directories(home: &Path, inherited: &OsStr) -> Vec<PathBuf> {
-    let mut dirs: Vec<_> = env::split_paths(inherited)
-        .filter(|dir| dir.is_absolute())
-        .collect();
-    // Finder provides a minimal PATH. The manager also resolves tools such as
-    // Node when constructing a full plan, so give every step the same search path.
-    for dir in [
-        home.join(".local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ] {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    dirs
-}
-
-pub(crate) fn command_path(home: &Path) -> OsString {
-    let inherited = env::var_os("PATH").unwrap_or_default();
-    env::join_paths(tool_directories(home, &inherited)).unwrap_or(inherited)
+pub(super) fn command_path(home: &Path) -> OsString {
+    crate::tool_path::command_path(home)
 }
 
 fn find_python(home: &Path) -> Result<PathBuf> {
@@ -190,6 +169,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_path::tool_directories;
 
     #[test]
     fn finder_path_includes_manager_dependencies_and_preserves_explicit_tools() {

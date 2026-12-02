@@ -3,8 +3,6 @@
 mod discovery;
 mod preview;
 
-pub(crate) use discovery::command_path;
-
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::Value;
 use std::ffi::OsStr;
