@@ -49,6 +49,7 @@ impl NoteSyncApp {
                 },
             );
             show_backup_status(ui, line);
+            self.show_ai_panel(ui);
             ui.separator();
             self.show_schedule_row(ui);
         });

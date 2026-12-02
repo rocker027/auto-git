@@ -70,7 +70,7 @@ fn tool_directories(home: &Path, inherited: &OsStr) -> Vec<PathBuf> {
     dirs
 }
 
-pub(super) fn command_path(home: &Path) -> OsString {
+pub(crate) fn command_path(home: &Path) -> OsString {
     let inherited = env::var_os("PATH").unwrap_or_default();
     env::join_paths(tool_directories(home, &inherited)).unwrap_or(inherited)
 }

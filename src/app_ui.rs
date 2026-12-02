@@ -1,5 +1,6 @@
 //! Main window: note list on the left, the open note on the right.
 
+use crate::ai_assist::AiAssist;
 use crate::config::AppConfig;
 use crate::editor::OpenNote;
 use crate::extra_search::{ExtraSearch, QmdSettings};
@@ -23,6 +24,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod ai_panel;
 mod backup_tab;
 mod embedded;
 #[cfg(test)]
@@ -84,6 +86,7 @@ pub struct NoteSyncApp {
     clear_undo: bool,
     menus: Option<SystemMenus>,
     hub_folder: Option<PathBuf>,
+    ai: AiAssist,
 }
 
 /// Tray menu and app menu. Kept alive here so the system keeps showing them.
@@ -142,6 +145,7 @@ impl NoteSyncApp {
             markdown_cache: egui_commonmark::CommonMarkCache::default(),
             menus,
             hub_folder: None,
+            ai: AiAssist::default(),
         };
         app.rescan();
         app
@@ -669,6 +673,7 @@ impl NoteSyncApp {
         self.refresh_editor();
         self.poll_library();
         self.tick_extra_search();
+        self.ai.poll();
 
         let colors = theme::palette(ctx.style().visuals.dark_mode);
         let line = self.status_line();
@@ -701,6 +706,7 @@ impl NoteSyncApp {
             || self.extra.is_busy()
             || self.scheduler.is_running()
             || self.scheduler.is_pushing()
+            || self.ai.is_busy()
             || self.editor.as_ref().is_some_and(|e| e.is_dirty() && !e.has_conflict);
         let next = if waiting { 200 } else { 1000 };
         ctx.request_repaint_after(Duration::from_millis(next));

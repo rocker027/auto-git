@@ -3,7 +3,7 @@
 use crate::git_ops::CommitOutcome;
 use crate::push_status::{folder_name, is_all_pushed, push_note, push_problem};
 use crate::scheduler::{BackupReport, FolderBackup};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,17 +108,29 @@ fn line(tone: Tone, text: &str) -> StatusLine {
     }
 }
 
+/// Folder, short text and full cause of every problem, backups before pushes.
+fn problems(report: &BackupReport) -> Vec<(&Path, String, String)> {
+    let backups = report.folders.iter().filter_map(|(folder, result)| {
+        folder_problem(folder, result).map(|(text, detail)| (folder.as_path(), text, detail))
+    });
+    let pushes = report.pushes.iter().filter_map(|(folder, push)| {
+        push_problem(folder, push).map(|(text, detail)| (folder.as_path(), text, detail))
+    });
+    backups.chain(pushes).collect()
+}
+
+/// The folder and full cause of the problem the status line shows first.
+pub fn first_problem_cause(report: &BackupReport) -> Option<(PathBuf, String)> {
+    let (folder, _, detail) = problems(report).into_iter().next()?;
+    Some((folder.to_path_buf(), detail))
+}
+
 fn first_problem(report: &BackupReport) -> Option<StatusLine> {
-    let problems: Vec<(String, String)> = report
-        .folders
-        .iter()
-        .filter_map(|(folder, result)| folder_problem(folder, result))
-        .chain(report.pushes.iter().filter_map(|(folder, push)| push_problem(folder, push)))
-        .collect();
-    let (text, _) = problems.first()?.clone();
+    let problems = problems(report);
+    let (_, text, _) = problems.first()?.clone();
     let detail = problems
         .iter()
-        .map(|(_, detail)| detail.as_str())
+        .map(|(_, _, detail)| detail.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
     Some(StatusLine {
@@ -267,9 +279,16 @@ mod tests {
         assert_eq!(status.text, "⚠ 找不到「Work」");
         assert!(status.detail.unwrap().contains("fetch first"));
 
+        let (folder, cause) = first_problem_cause(&done).unwrap();
+        assert_eq!(folder, PathBuf::from("/n/Work"), "the shown problem comes first");
+        assert!(cause.contains("資料夾不見了"));
+
         done.folders.pop();
         let status = backup_status(&state(Some(&done)), now);
         assert_eq!(status.text, "⚠ 「Wiki」的遠端有較新的版本，請先 git pull");
+        let (folder, cause) = first_problem_cause(&done).unwrap();
+        assert_eq!(folder, PathBuf::from("/n/Wiki"));
+        assert!(cause.contains("fetch first"));
     }
 
     #[test]

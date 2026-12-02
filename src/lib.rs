@@ -1,3 +1,4 @@
+pub mod ai_assist;
 pub mod app_ui;
 pub mod config;
 pub mod controls;

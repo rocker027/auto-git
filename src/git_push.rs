@@ -157,25 +157,34 @@ fn run_with_deadline(mut command: Command, timeout: Duration) -> Result<(ExitSta
 
 /// Git starts ssh or an https helper; a group lets all of them be stopped.
 #[cfg(unix)]
-fn own_process_group(command: &mut Command) {
+pub(crate) fn own_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn own_process_group(_command: &mut Command) {}
+pub(crate) fn own_process_group(_command: &mut Command) {}
 
-fn stop_with_helpers(child: &mut std::process::Child) {
+/// Stops every process in the group a child started with `own_process_group`.
+pub(crate) fn kill_group(leader: u32) {
     #[cfg(unix)]
     {
-        let group = format!("-{}", child.id());
+        let group = format!("-{leader}");
         let _ = Command::new("/bin/kill").args(["-KILL", "--", &group]).status();
     }
+    #[cfg(not(unix))]
+    let _ = leader;
+}
+
+pub(crate) fn stop_with_helpers(child: &mut std::process::Child) {
+    kill_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
 
-fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<String> {
+pub(crate) fn read_in_background(
+    pipe: Option<impl Read + Send + 'static>,
+) -> mpsc::Receiver<String> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();

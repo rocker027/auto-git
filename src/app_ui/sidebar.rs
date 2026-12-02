@@ -47,6 +47,9 @@ impl NoteSyncApp {
                 if show_status_link(ui, line) {
                     self.request_tab(Tab::Backup);
                 }
+                if line.tone == Tone::Problem {
+                    self.show_ai_shortcut(ui);
+                }
                 self.show_folder_error(ui);
                 ui.add_space(2.0);
                 self.show_note_list(ui);
