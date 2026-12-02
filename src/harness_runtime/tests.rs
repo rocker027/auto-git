@@ -81,11 +81,20 @@ fn installed_manager_round_trip_in_isolated_home() -> Result<()> {
     let initial = "---\nname: sample\ndescription: fixture\nmetadata: {category: fixture, harness_roles: [coding]}\n---\nfirst";
     write_fixture_file(&source, skill, initial.as_bytes());
     write_fixture_file(&source, "tools/harness.py", b"# fixture source only\n");
-    assert!(Command::new("git")
-        .args(["init", "--quiet"])
-        .arg(&source)
-        .status()?
-        .success());
+    write_fixture_file(&source, VERSION_PATH, b"2026.11.19.1\n");
+    let hooks = base.join("no-hooks");
+    fs::create_dir(&hooks)?;
+    for args in [
+        vec!["init", "--quiet", "-b", "main"],
+        vec!["config", "user.name", "fixture"],
+        vec!["config", "user.email", "fixture@example.invalid"],
+        vec!["config", "core.hooksPath", hooks.to_str().unwrap()],
+        vec!["add", "-A"],
+        vec!["commit", "--quiet", "-m", "fixture"],
+    ] {
+        let status = Command::new("git").arg("-C").arg(&source).args(args).status()?;
+        assert!(status.success());
+    }
     let editor = crate::harness_source::Source::open(&source)?;
     let documents = editor.documents()?;
     let full = runtime.plan(&source, Scope::Configuration)?;
@@ -137,6 +146,29 @@ fn installed_manager_round_trip_in_isolated_home() -> Result<()> {
         assert_eq!(runtime.identity()?.clis, before);
         assert!(runtime.plan(&source, scope)?.can_apply);
     }
+
+    // The deployment already carries the source label, so publishing must bump it
+    // first. Only the preview made after the bump may be applied.
+    let VersionStep::Bump(bump) = next_release_version(&runtime, &editor)? else {
+        panic!("deployed label was reused");
+    };
+    let note = bump.commit(&editor)?;
+    let label = fs::read_to_string(source.join(VERSION_PATH))?.trim().to_owned();
+    assert!(note.contains(&label), "{note}");
+    // The second press after the new preview reuses the unpublished label.
+    assert!(matches!(
+        next_release_version(&runtime, &editor)?,
+        VersionStep::Unchanged(_)
+    ));
+    let plan = runtime.plan(&source, Scope::Instructions)?;
+    assert!(runtime.publish(&plan)?.verified);
+    let (_, instructions, _) = &runtime.identity()?.clis[1];
+    assert!(instructions.starts_with(&format!("{label}（")), "{instructions}");
+    // Once published, the next change needs another label.
+    assert!(matches!(
+        next_release_version(&runtime, &editor)?,
+        VersionStep::Bump(_)
+    ));
     Ok(())
 }
 

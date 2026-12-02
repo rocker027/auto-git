@@ -2,6 +2,9 @@
 //! argument and never supplies the Python program that executes a transaction.
 mod discovery;
 mod preview;
+mod release_version;
+
+pub use release_version::{next_release_version, LabelBump, VersionStep, VERSION_PATH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::Value;

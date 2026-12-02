@@ -1,5 +1,8 @@
 //! Edits the selected harness source checkout. The deployed release is read-only.
 mod checkout;
+mod release_version;
+
+pub use release_version::VersionState;
 
 use anyhow::{bail, ensure, Context, Result};
 use checkout::Checkout;
