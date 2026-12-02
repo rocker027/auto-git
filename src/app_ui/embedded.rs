@@ -15,30 +15,11 @@ pub(super) fn show_composing_editor(
     id: egui::Id,
     deferred: &mut Vec<egui::Event>,
 ) {
-    if !deferred.is_empty() {
-        ui.input_mut(|input| {
-            input.events.splice(..0, deferred.drain(..));
-        });
-    }
-    let events: Vec<_> = ui.input(|input| {
-        input
-            .events
-            .iter()
-            .filter(|e| matches!(e, egui::Event::Ime(_)))
-            .cloned()
-            .collect()
-    });
-    let state = egui::text_edit::TextEditState::load(ui.ctx(), id);
+    crate::editor_view::replay_ime(ui.ctx(), deferred);
+    let field = crate::editor_view::ComposingField::capture(ui.ctx(), id);
     super::show_text_editor(ui, editor, id);
-    if !ui.memory(|memory| memory.has_focus(id)) {
-        if let Some(state) = state {
-            state.store(ui.ctx(), id);
-        }
-        ui.memory_mut(|memory| memory.request_focus(id));
+    if field.restore_if_unfocused(ui.ctx(), deferred) {
         editor.is_composing = true;
-        // TextEdit ignores events in the unfocused frame. Deliver them after focus returns.
-        *deferred = events;
-        ui.ctx().request_repaint();
     }
 }
 
@@ -64,7 +45,28 @@ impl NoteSyncApp {
     }
 
     pub fn show_embedded(&mut self, ctx: &egui::Context) {
-        self.show_workspace(ctx);
+        self.show_workspace(ctx, true);
+    }
+
+    /// Renders inside a host window that already owns the top destination bar.
+    pub fn show_in_host(&mut self, ctx: &egui::Context) {
+        self.show_workspace(ctx, false);
+    }
+
+    pub fn active_tab(&self) -> crate::tab_bar::Tab {
+        self.tab
+    }
+
+    /// Switches between Notes and Backup, flushing or guarding unsaved note edits first.
+    pub fn switch_tab(&mut self, target: crate::tab_bar::Tab) -> bool {
+        if self.tab == target {
+            return true;
+        }
+        if self.tab == crate::tab_bar::Tab::Notes && !self.leave_embedded() {
+            return false;
+        }
+        self.tab = target;
+        true
     }
 
     /// A failed save leaves the editor open with the conflict or write error visible.
@@ -135,21 +137,29 @@ impl NoteSyncApp {
         self.scheduler.last_report()
     }
 
-    pub(super) fn show_add_hub(&mut self, ui: &mut egui::Ui) {
-        let Some(path) = &self.hub_folder else {
-            return;
-        };
-        if self.config.lock().unwrap().folders.contains(path) {
-            return;
-        }
-        if ui
-            .button("加入 AI SDLC Hub 備份")
-            .on_hover_text(path.display().to_string())
-            .clicked()
-        {
-            self.add_folder(path.clone());
-        }
+    pub(super) fn unwatched_hub_folder(&self) -> Option<PathBuf> {
+        let path = self.hub_folder.as_ref()?;
+        (!self.config.lock().unwrap().folders.contains(path)).then(|| path.clone())
     }
+
+    /// Returns whether the suggested Hub was offered, so the folder picker can be secondary.
+    pub(super) fn show_add_hub(&mut self, ui: &mut egui::Ui, primary: bool) -> bool {
+        let Some(path) = self.unwatched_hub_folder() else {
+            return false;
+        };
+        let label = "加入 AI SDLC Hub 備份";
+        let response = if primary {
+            ui.add(egui::Label::new(path.display().to_string()).wrap());
+            crate::widgets::add_primary_button(ui, true, crate::widgets::primary_button(label, 14.0))
+        } else {
+            ui.button(label).on_hover_text(path.display().to_string())
+        };
+        if response.clicked() {
+            self.add_folder(path);
+        }
+        true
+    }
+
 }
 
 #[cfg(test)]
@@ -163,6 +173,42 @@ mod tests {
         let scheduler = Scheduler::start(config.clone(), dirty.clone());
         scheduler.set_paused(true);
         NoteSyncApp::from_parts(config, dirty, scheduler, None)
+    }
+
+    #[test]
+    fn backup_shortcut_saves_text_received_in_the_same_frame() {
+        use crate::app_ui::hub_tests::frame;
+        use crate::editor_view::ViewMode;
+        use crate::tab_bar::Tab;
+
+        let dir = tempdir().unwrap();
+        let note = dir.path().join("draft.md");
+        std::fs::write(&note, "").unwrap();
+        let mut app = workspace();
+        app.config.lock().unwrap().folders.push(dir.path().into());
+        app.request_open_in_mode(note.clone(), ViewMode::Edit);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("note-editor", &note))));
+        frame(&mut app, &ctx, vec![egui::Event::Text("先".into())]);
+        assert_eq!(app.editor.as_ref().unwrap().text, "先");
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("最後輸入".into()),
+                egui::Event::Key {
+                    key: egui::Key::Num2,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+        );
+        assert_eq!(app.active_tab(), Tab::Backup);
+        assert_eq!(std::fs::read_to_string(note).unwrap(), "先最後輸入");
+        app.finish_embedded();
     }
 
     #[test]
@@ -349,7 +395,15 @@ mod tests {
         scheduler.set_paused(true);
         let mut app = NoteSyncApp::embedded(config.clone(), dirty, scheduler);
         let ctx = egui::Context::default();
-        let first = frame(&mut app, &ctx, vec![]);
+        let mut first = frame(&mut app, &ctx, vec![]);
+        if original.folders.is_empty() {
+            assert!(text_position(&first, "加入筆記資料夾").is_some());
+            assert!(text_position(&first, "選擇其他資料夾…").is_some());
+            assert!(text_position(&first, "可閱讀資料夾內的 Markdown 筆記。自動備份會把檔案變更存成這台 Mac 上的 Git 版本。").is_some());
+        } else {
+            click(&mut app, &ctx, text_position(&first, "備份").unwrap());
+            first = frame(&mut app, &ctx, vec![]);
+        }
         assert_eq!(config.lock().unwrap().folders, original.folders);
         assert_eq!(AppConfig::load().unwrap().folders, original.folders);
 

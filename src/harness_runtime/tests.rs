@@ -20,7 +20,10 @@ fn stale_or_malformed_preview_cannot_be_treated_as_publishable() {
     let mut plan = json!({"plan_hash":digest,"release_hash":digest,"noop":false,"changes":[],"warnings":[],"clis":["codex"]});
     assert!(preview::summarize(&plan).is_err());
     plan["noop"] = Value::Bool(true);
-    assert!(preview::summarize(&plan).unwrap().0.noop);
+    let (preview, _) = preview::summarize(&plan).unwrap();
+    assert!(preview.noop);
+    assert_eq!(preview.change_count(), 0);
+    assert_eq!(preview.warning_count(), 0);
     plan["blockers"] = json!(["fixture conflict"]);
     assert!(preview::summarize(&plan)
         .unwrap_err()
@@ -166,6 +169,8 @@ esac
         release_hash: "b".repeat(64),
         clis: vec!["codex".into()],
         summary: String::new(),
+        change_count: 1,
+        warning_count: 0,
         can_apply: true,
         scope: Scope::Skills,
         source: root.clone(),
@@ -217,7 +222,13 @@ esac
         root.join("plan.json"),
         serde_json::to_vec(&json!({
             "clis":["claude","codex"],"plan_hash":"c".repeat(64),"release_hash":release,"noop":false,
-            "changes":[{"path":"example","changed":true,"before":{"kind":"absent"},"after":{"kind":"file"}}],"warnings":[]
+            "changes":[
+                {"path":"/full/location/example","changed":true,"before":{"kind":"absent"},"after":{"kind":"file"}},
+                {"path":"/already/current","changed":false,"before":{"kind":"file"},"after":{"kind":"file"}}
+            ],
+            "warnings":["fixture warning"],
+            "cleanup":{"/old/location":"unlink"},
+            "skill_changes":{"codex":{"add":["sample"],"update":[],"remove":[],"previous_snapshot_unavailable":true}}
         }))?,
     )?;
     let runtime = Runtime {
@@ -227,6 +238,16 @@ esac
         python: fake,
     };
     let plan = runtime.plan(&source, Scope::Configuration)?;
+    assert_eq!(plan.tool_names(), "Claude Code、Codex");
+    assert_eq!(plan.change_count, 1);
+    assert_eq!(plan.warning_count, 2);
+    for detail in [
+        "/full/location/example", "/old/location", "fixture warning",
+        "上次的技能快照無法取得", "技能 codex（新增）  sample", &release, &plan.hash,
+    ] {
+        assert!(plan.summary.contains(detail), "missing preview detail {detail}");
+    }
+    assert!(!plan.summary.contains("/already/current"));
     let expected = json!({"release_hash":release,"skills_release_hash":release});
     for entry in [
         json!({"release_hash":other,"skills_release_hash":release}),

@@ -19,12 +19,19 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
+    Notes,
+    Backup,
     Overview,
     Editor,
     Publish,
-    Hub,
+}
+
+impl Page {
+    fn is_settings(self) -> bool {
+        matches!(self, Self::Overview | Self::Editor | Self::Publish)
+    }
 }
 
 struct Draft {
@@ -66,6 +73,7 @@ enum Outcome {
     Deployment(Runtime, Identity),
     Workspace(Workspace),
     Cancelled,
+    ReceiptSelected(PathBuf),
     Document(Draft),
     Saved {
         documents: Result<Vec<Document>>,
@@ -98,6 +106,7 @@ enum Confirmation {
 /// Harness configuration and the shared SDLC notes workspace in one window.
 pub struct HarnessApp {
     page: Page,
+    settings_page: Page,
     hub: HubWorkspace,
     runtime: Option<Runtime>,
     identity: Option<Identity>,
@@ -109,6 +118,7 @@ pub struct HarnessApp {
     raw_editor: bool,
     editor_epoch: u64,
     composing: bool,
+    deferred_ime: Vec<egui::Event>,
     save_requested: bool,
     scope: Scope,
     plan: Option<Plan>,
@@ -148,7 +158,8 @@ impl HarnessApp {
 
     fn empty(candidate: Option<&Path>) -> Self {
         Self {
-            page: Page::Overview,
+            page: Page::Notes,
+            settings_page: Page::Overview,
             hub: HubWorkspace::Inactive,
             runtime: None,
             identity: None,
@@ -160,6 +171,7 @@ impl HarnessApp {
             raw_editor: false,
             editor_epoch: 0,
             composing: false,
+            deferred_ime: Vec::new(),
             save_requested: false,
             scope: Scope::Instructions,
             plan: None,
@@ -224,6 +236,7 @@ impl HarnessApp {
     fn reset_editor_state(&mut self) {
         self.editor_epoch = self.editor_epoch.wrapping_add(1);
         self.composing = false;
+        self.deferred_ime.clear();
     }
 
     fn dirty(&self) -> bool {
@@ -307,6 +320,7 @@ impl HarnessApp {
                     );
                 }
             }
+            Outcome::ReceiptSelected(path) => self.receipt = path.display().to_string(),
             Outcome::Cancelled => (),
             Outcome::Document(draft) => {
                 self.set_scope(scope_for(draft.doc.kind));
@@ -478,7 +492,7 @@ impl HarnessApp {
             self.scope = scope_for(draft.doc.kind);
         }
         self.plan = None;
-        let mut message = String::from("已儲存到來源目錄，尚未發布到本機 CLI。");
+        let mut message = String::from("已儲存設定檔，尚未套用到這台電腦。");
         if let Some(notice) = notice.as_deref() {
             message.push('\n');
             message.push_str(notice);

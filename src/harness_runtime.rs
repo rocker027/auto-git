@@ -45,6 +45,8 @@ impl Scope {
 pub struct Plan {
     pub hash: String,
     pub summary: String,
+    pub(crate) change_count: usize,
+    pub(crate) warning_count: usize,
     pub can_apply: bool,
     pub scope: Scope,
     pub source: PathBuf,
@@ -52,6 +54,18 @@ pub struct Plan {
     clis: Vec<String>,
     manager: PathBuf,
     state: PathBuf,
+}
+
+impl Plan {
+    pub(crate) fn tool_names(&self) -> String {
+        self.clis.iter().map(|cli| match cli.as_str() {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "cursor" => "Cursor",
+            "antigravity" => "Antigravity",
+            other => other,
+        }).collect::<Vec<_>>().join("、")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +172,8 @@ impl Runtime {
         }
         let (preview, summary) = preview::summarize(&value)?;
         Ok(Plan {
+            change_count: preview.change_count(),
+            warning_count: preview.warning_count(),
             hash: preview.plan_hash,
             release_hash: preview.release_hash,
             clis: preview.clis,

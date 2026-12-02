@@ -1,14 +1,129 @@
-//! Views for versions, source files and the local publication transaction.
+//! Views for the three-destination workspace, versions, source files and local publication.
 
 use super::*;
+use crate::controls::{segmented, status_pill, underline_tabs};
+use crate::tab_bar::Tab;
+use crate::theme;
 use crate::widgets::{add_primary_button, primary_button, secondary_label};
-use egui::{Button, RichText, ScrollArea, TextEdit, Ui};
+use egui::{Button, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui};
+
+const SETTINGS_MAX_WIDTH: f32 = 760.0;
 
 impl HarnessApp {
     pub(super) fn show(&mut self, ctx: &egui::Context) {
         self.hub.poll(ctx);
         let current = self.page;
         let mut selected = current;
+        crate::editor_view::replay_ime(ctx, &mut self.deferred_ime);
+        let composing_field = if current == Page::Editor && self.composing {
+            crate::editor_view::ComposingField::focused(ctx)
+        } else {
+            None
+        };
+        self.track_editor_ime(ctx);
+        self.handle_global_shortcuts(ctx, current, &mut selected);
+        self.show_top_bar(ctx, current, &mut selected);
+
+        if self.page != Page::Editor {
+            self.composing = false;
+        }
+        if !self.page.is_settings() {
+            let hub_tab = if self.page == Page::Backup {
+                Tab::Backup
+            } else {
+                Tab::Notes
+            };
+            if let Some(after_tab) = self.hub.show(ctx, hub_tab) {
+                let synced = match after_tab {
+                    Tab::Notes => Page::Notes,
+                    Tab::Backup => Page::Backup,
+                };
+                if selected == current && synced != current {
+                    selected = synced;
+                }
+            }
+        } else {
+            self.status_bar(ctx);
+            self.show_settings_panel(ctx, &mut selected);
+        }
+        if let Some(field) = composing_field {
+            if ctx.input(|input| input.focused)
+                && field.restore_if_unfocused(ctx, &mut self.deferred_ime)
+            {
+                self.composing = true;
+            }
+        }
+        if std::mem::take(&mut self.save_requested) {
+            self.save(ctx);
+        }
+        self.apply_navigation(ctx, current, selected);
+        if self.page.is_settings() {
+            self.settings_page = self.page;
+        }
+        self.confirmation(ctx);
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context, current: Page, selected: &mut Page) {
+        if self.confirm.is_some() {
+            return;
+        }
+        if current == Page::Editor
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+        {
+            self.save_requested = true;
+        }
+        if current.is_settings() {
+            let command = egui::Modifiers::COMMAND;
+            let (to_notes, to_backup) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(command, egui::Key::Num1),
+                    i.consume_key(command, egui::Key::Num2),
+                )
+            });
+            if to_notes {
+                *selected = Page::Notes;
+            } else if to_backup {
+                *selected = Page::Backup;
+            }
+        }
+    }
+
+    fn apply_navigation(&mut self, ctx: &egui::Context, current: Page, selected: Page) {
+        if selected == current {
+            return;
+        }
+        if current == Page::Editor && self.composing {
+            self.set_notice("請先完成輸入法選字，再離開設定編輯。", false);
+            ctx.request_repaint();
+            return;
+        }
+        let allowed = match (current, selected) {
+            (Page::Notes, Page::Backup) => self
+                .hub
+                .notes_mut()
+                .is_none_or(|notes| notes.switch_tab(Tab::Backup)),
+            (Page::Notes, _) => self.save_note_before_leaving(),
+            (_, Page::Notes) => {
+                if let Some(notes) = self.hub.notes_mut() {
+                    let _ = notes.switch_tab(Tab::Notes);
+                }
+                true
+            }
+            (_, Page::Backup) => {
+                if let Some(notes) = self.hub.notes_mut() {
+                    let _ = notes.switch_tab(Tab::Backup);
+                }
+                true
+            }
+            _ => true,
+        };
+        if allowed {
+            self.page = selected;
+            ctx.request_repaint();
+        }
+    }
+
+    fn track_editor_ime(&mut self, ctx: &egui::Context) {
         ctx.input(|input| {
             for event in &input.events {
                 match event {
@@ -23,190 +138,235 @@ impl HarnessApp {
                 }
             }
         });
-        if self.confirm.is_none()
-            && self.page == Page::Editor
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
-        {
-            self.save_requested = true;
-        }
-        egui::TopBottomPanel::top("workspace-tabs").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut selected, Page::Overview, "部署總覽");
-                ui.selectable_value(&mut selected, Page::Editor, "設定編輯");
-                ui.selectable_value(&mut selected, Page::Publish, "本機發布");
-                ui.selectable_value(&mut selected, Page::Hub, "SDLC Hub");
-            });
-            ui.add_space(4.0);
-        });
+    }
 
-        if self.page != Page::Editor {
-            self.composing = false;
+    fn show_top_bar(&self, ctx: &egui::Context, current: Page, selected: &mut Page) {
+        let colors = theme::palette(ctx.style().visuals.dark_mode);
+        let bar_margin = Margin { left: 14, right: 14, top: 6, bottom: 6 };
+        egui::TopBottomPanel::top("workspace-tabs")
+            .frame(egui::Frame::new().fill(colors.background).inner_margin(bar_margin))
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    show_workspace_switcher(ui, current, self.settings_page, selected);
+                    self.show_top_status_badge(ui, current);
+                });
+            });
+    }
+
+    fn show_top_status_badge(&self, ui: &mut Ui, current: Page) {
+        let colors = theme::of(ui);
+        if self.dirty() {
+            status_pill(ui, "設定未儲存", colors.warning);
+        } else if self.plan.as_ref().is_some_and(|plan| plan.can_apply) {
+            status_pill(ui, "設定待套用", colors.accent_text);
+        } else if !current.is_settings() && self.identity_error.is_some() {
+            status_pill(ui, "無法讀取設定版本", colors.error);
         }
-        if self.page == Page::Hub {
-            self.hub.show(ctx);
-        } else {
-            self.status_bar(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 9.0;
+    }
+
+    fn show_settings_panel(&mut self, ctx: &egui::Context, selected: &mut Page) {
+        let colors = theme::palette(ctx.style().visuals.dark_mode);
+        let panel_margin = Margin { left: 20, right: 20, top: 10, bottom: 10 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(colors.background).inner_margin(panel_margin))
+            .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .id_salt(("workspace-page", self.page as u8))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
-                        Page::Overview => self.overview(ui),
-                        Page::Editor => self.editor(ui),
-                        Page::Publish => self.publication(ui),
-                        Page::Hub => unreachable!(),
+                    .show(ui, |ui| {
+                        theme::centered_column(ui, SETTINGS_MAX_WIDTH, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            let sections = [
+                                (Page::Overview, "目前版本"),
+                                (Page::Editor, "編輯設定"),
+                                (Page::Publish, "套用設定"),
+                            ];
+                            underline_tabs(ui, selected, &sections);
+                            ui.add_space(2.0);
+                            match self.page {
+                                Page::Overview => self.overview(ui),
+                                Page::Editor => self.editor(ui),
+                                Page::Publish => self.publication(ui),
+                                Page::Notes | Page::Backup => unreachable!(),
+                            }
+                        });
                     });
             });
-        }
-        // Apply all text and input-method events in this frame before taking the save snapshot.
-        if std::mem::take(&mut self.save_requested) {
-            self.save(ctx);
-        }
-        if selected != current && (current != Page::Hub || self.save_note_before_leaving()) {
-            self.page = selected;
-            ctx.request_repaint();
-        }
-        self.confirmation(ctx);
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
         if self.job.is_none() && self.notice.is_none() {
             return;
         }
-        egui::TopBottomPanel::bottom("workspace-status").show(ctx, |ui| {
-            if let Some(job) = &self.job {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(job.title);
-                });
-            } else if let Some(notice) = &self.notice {
-                ScrollArea::vertical()
-                    .id_salt("action-status")
-                    .max_height(88.0)
-                    .show(ui, |ui| {
-                        let color = if notice.error {
-                            ui.visuals().error_fg_color
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        ui.colored_label(color, &notice.text);
+        let colors = theme::palette(ctx.style().visuals.dark_mode);
+        let margin = Margin { left: 16, right: 16, top: 6, bottom: 10 };
+        egui::TopBottomPanel::bottom("workspace-status")
+            .frame(egui::Frame::new().fill(colors.background).inner_margin(margin))
+            .show_separator_line(true)
+            .show(ctx, |ui| {
+                if let Some(job) = &self.job {
+                    theme::recessed_box(ui, 8).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(job.title);
+                        });
                     });
+                } else if let Some(notice) = &self.notice {
+                    show_notice_banner(ui, notice);
+                }
+            });
+    }
+
+    fn overview(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("本機部署版本");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!self.busy(), Button::new("重新整理")).clicked() {
+                    self.reload_deployment(ui.ctx());
+                }
+            });
+        });
+        theme::section_card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.show_deployment_table(ui);
+        });
+        theme::section_card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.source_controls(ui);
+            if self.source_selected() && ui.button("編輯設定檔").clicked() {
+                self.page = Page::Editor;
             }
         });
     }
 
-    fn overview(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("本機部署版本");
-            if ui
-                .add_enabled(!self.busy(), Button::new("重新整理"))
-                .clicked()
-            {
-                self.reload_deployment(ui.ctx());
-            }
-        });
+    fn show_deployment_table(&self, ui: &mut Ui) {
         if let Some(err) = &self.identity_error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
-        if let Some(identity) = &self.identity {
+        let Some(identity) = &self.identity else {
+            if !self.busy() {
+                secondary_label(ui, "尚未取得本機部署版本。");
+            }
+            return;
+        };
+        theme::recessed_box(ui, 8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong("管理工具");
-                ui.label(&identity.tool);
+                ui.label(RichText::new(&identity.tool).monospace());
             });
-            ui.add_space(6.0);
-            if identity.clis.is_empty() {
-                ui.label("目前尚無 CLI 部署登記。");
-            } else {
-                ui.columns(3, |cols| {
-                    for (cell, title) in cols.iter_mut().zip(["CLI", "指令版本", "技能版本"])
-                    {
-                        cell.strong(title);
-                    }
-                });
-                ui.separator();
-                for (name, instructions, skills) in &identity.clis {
-                    ui.columns(3, |cols| {
-                        cols[0].label(name);
-                        cols[1].label(instructions);
-                        cols[2].label(skills);
-                    });
-                }
-            }
-        } else if !self.busy() {
-            ui.label("尚未取得本機部署版本。");
+        });
+        if identity.clis.is_empty() {
+            secondary_label(ui, "目前尚無 CLI 部署登記。");
+            return;
         }
-        ui.add_space(16.0);
+        let colors = theme::of(ui);
+        ui.columns(3, |cols| {
+            for (cell, title) in cols.iter_mut().zip(["CLI", "指令版本", "技能版本"]) {
+                cell.label(RichText::new(title).small().strong().color(colors.secondary));
+            }
+        });
         ui.separator();
-        self.source_controls(ui);
-        if self.source_selected() && ui.button("編輯設定檔").clicked() {
-            self.page = Page::Editor;
+        for (name, instructions, skills) in &identity.clis {
+            ui.columns(3, |cols| {
+                cols[0].strong(name);
+                cols[1].label(RichText::new(instructions).monospace());
+                cols[2].label(RichText::new(skills).monospace());
+            });
         }
     }
 
     fn source_controls(&mut self, ui: &mut Ui) {
-        ui.strong("設定來源目錄");
         let unlocked = !self.should_hold_window();
-        let input = ui.add_enabled(
-            unlocked,
-            TextEdit::singleline(&mut self.source_input)
-                .desired_width(f32::INFINITY)
-                .hint_text("Harness Git 工作目錄的完整路徑"),
-        );
-        if input.changed() {
-            self.plan = None;
-        }
-        let submitted = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let ctx = ui.ctx().clone();
-        ui.horizontal_wrapped(|ui| {
-            let label = if self.source_selected() {
-                "重新載入來源"
-            } else {
-                "開啟來源"
-            };
-            if ui
-                .add_enabled(
-                    unlocked && !self.source_input.trim().is_empty(),
-                    Button::new(label),
-                )
-                .clicked()
-                || submitted
-            {
-                self.open_workspace(&ctx, false);
-            }
-            if ui
-                .add_enabled(unlocked, Button::new("選擇資料夾…"))
-                .clicked()
-            {
-                self.open_workspace(&ctx, true);
-            }
-        });
+        ui.strong("設定資料夾");
         if let Some(ws) = &self.workspace {
-            if self.source_selected() {
-                secondary_label(ui, &format!("已載入 {} 份設定檔", ws.documents.len()));
-            } else {
-                secondary_label(ui, "按「開啟來源」載入輸入的路徑。");
-            }
+            theme::recessed_box(ui, 8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(ws.source.root().display().to_string())
+                            .monospace()
+                            .size(12.5),
+                    )
+                    .wrap(),
+                );
+            });
+        } else {
+            secondary_label(ui, "選擇存放 Harness 設定檔的 Git 資料夾。");
         }
+        let choose = if self.source_selected() || !unlocked {
+            ui.add_enabled(unlocked, Button::new("選擇設定資料夾…"))
+        } else {
+            add_primary_button(ui, true, primary_button("選擇設定資料夾…", 13.5))
+        };
+        if choose.clicked() {
+            self.open_workspace(ui.ctx(), true);
+        }
+        self.show_manual_source_input(ui, unlocked);
+    }
+
+    fn show_manual_source_input(&mut self, ui: &mut Ui, unlocked: bool) {
+        egui::CollapsingHeader::new("輸入資料夾路徑")
+            .id_salt(("source-path", self.page as u8))
+            .show(ui, |ui| {
+                let input = ui.add_enabled(
+                    unlocked,
+                    TextEdit::singleline(&mut self.source_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("完整路徑"),
+                );
+                if input.changed() {
+                    self.plan = None;
+                }
+                let submitted = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let label = if self.source_selected() {
+                    "重新載入"
+                } else {
+                    "開啟資料夾"
+                };
+                let can_open = unlocked && !self.source_input.trim().is_empty();
+                if ui.add_enabled(can_open, Button::new(label)).clicked() || submitted {
+                    self.open_workspace(ui.ctx(), false);
+                }
+            });
     }
 
     fn editor(&mut self, ui: &mut Ui) {
-        ui.heading("設定編輯");
+        ui.heading("編輯設定檔");
         if !self.source_selected() {
-            self.source_controls(ui);
+            theme::section_card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                self.source_controls(ui);
+            });
             return;
         }
-        if let Some(ws) = &self.workspace {
-            secondary_label(ui, &ws.source.root().display().to_string());
+        theme::compact_card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(ws) = &self.workspace {
+                secondary_label(ui, &ws.source.root().display().to_string());
+            }
+            self.document_picker(ui);
+            if self.draft.is_none() {
+                secondary_label(ui, "選取檔案後即可編輯。");
+            } else {
+                self.show_draft_header(ui);
+            }
+        });
+        if self.draft.is_some() {
+            self.show_draft_body(ui);
         }
-        self.document_picker(ui);
-        let Some(draft) = self.draft.as_ref() else {
-            ui.label("選取檔案後即可編輯。");
-            return;
-        };
+    }
+
+    fn show_draft_header(&mut self, ui: &mut Ui) {
+        let Some(draft) = self.draft.as_ref() else { return };
         ui.separator();
-        ui.strong(draft.doc.relative.display().to_string());
+        ui.label(RichText::new(draft.doc.relative.display().to_string()).strong().monospace());
         let help = match draft.doc.kind {
             DocumentKind::Profile => "可調整各角色的 instructions 清單，路徑從來源目錄起算。",
             DocumentKind::Instruction => "編輯共用或角色指令。",
@@ -218,32 +378,38 @@ impl HarnessApp {
         };
         secondary_label(ui, help);
         self.editor_actions(ui);
-        let Some(draft) = &self.draft else { return };
-        if draft.doc.kind == DocumentKind::Profile
-            || draft.skill_routing == Some(SkillRouting::Metadata)
-        {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.raw_editor, false, "設定表單");
-                ui.selectable_value(&mut self.raw_editor, true, "原始檔");
-            });
-            if !self.raw_editor {
-                let idle = !self.busy();
-                let Some(draft) = &mut self.draft else { return };
-                let changed = ui
-                    .push_id(("settings-form", self.editor_epoch), |ui| {
-                        ui.add_enabled_ui(idle, |ui| {
-                            forms::settings_form(ui, draft.doc.kind, &mut draft.text)
+    }
+
+    fn show_draft_body(&mut self, ui: &mut Ui) {
+        let has_form = self.draft.as_ref().is_some_and(|draft| {
+            draft.doc.kind == DocumentKind::Profile
+                || draft.skill_routing == Some(SkillRouting::Metadata)
+        });
+        theme::section_card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if has_form {
+                let modes = [(false, "設定表單", ""), (true, "原始檔", "")];
+                segmented(ui, &mut self.raw_editor, &modes);
+                if !self.raw_editor {
+                    let idle = !self.busy();
+                    let Some(draft) = &mut self.draft else { return };
+                    let changed = ui
+                        .push_id(("settings-form", self.editor_epoch), |ui| {
+                            ui.add_enabled_ui(idle, |ui| {
+                                forms::settings_form(ui, draft.doc.kind, &mut draft.text)
+                            })
+                            .inner
                         })
-                        .inner
-                    })
-                    .inner;
-                if changed {
-                    self.plan = None;
+                        .inner;
+                    if changed {
+                        self.plan = None;
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        self.editor_text(ui);
+            self.editor_text(ui);
+        });
     }
 
     fn document_picker(&mut self, ui: &mut Ui) {
@@ -303,7 +469,7 @@ impl HarnessApp {
             if add_primary_button(
                 ui,
                 idle && dirty && !self.composing,
-                primary_button("儲存到來源", 14.0),
+                primary_button("儲存設定檔", 13.5),
             )
             .on_hover_text("⌘S")
             .clicked()
@@ -314,14 +480,14 @@ impl HarnessApp {
                 if ui.add_enabled(idle, Button::new("捨棄修改…")).clicked() {
                     self.confirm = Some(Confirmation::Discard);
                 }
-                ui.label("有未儲存的修改");
+                secondary_label(ui, "先儲存或捨棄修改，才能換檔。");
             } else if ui.add_enabled(idle, Button::new("重新讀取檔案")).clicked() {
                 if let Some(draft) = &self.draft {
                     self.read_doc(ui.ctx(), draft.doc.clone());
                 }
             }
             if ui
-                .add_enabled(idle && !dirty, Button::new("前往發布"))
+                .add_enabled(idle && !dirty, Button::new("前往套用設定"))
                 .clicked()
             {
                 self.page = Page::Publish;
@@ -333,118 +499,201 @@ impl HarnessApp {
         let idle = !self.busy();
         let Some(draft) = &mut self.draft else { return };
         let path = draft.doc.relative.clone();
-        let available = ui.available_height().max(160.0);
-        ScrollArea::vertical()
-            .id_salt(("source-text", &path))
-            .max_height(available)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                if ui
-                    .add_enabled(
-                        idle,
-                        TextEdit::multiline(&mut draft.text)
-                            .id_salt(("edit", self.editor_epoch))
-                            .code_editor()
-                            .lock_focus(false)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(14),
-                    )
-                    .changed()
-                {
-                    self.plan = None;
-                }
-            });
+        let available = ui.available_height().max(180.0);
+        theme::recessed_box(ui, 8).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt(("source-text", &path))
+                .max_height(available)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            idle,
+                            TextEdit::multiline(&mut draft.text)
+                                .id_salt(("edit", self.editor_epoch))
+                                .code_editor()
+                                .frame(false)
+                                .lock_focus(false)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(14),
+                        )
+                        .changed()
+                    {
+                        self.plan = None;
+                    }
+                });
+        });
     }
 
     fn publication(&mut self, ui: &mut Ui) {
-        ui.heading("本機發布");
-        if let Some(workspace) = &self.workspace {
-            ui.label(format!("來源目錄　{}", workspace.source.root().display()));
+        ui.heading("套用到這台電腦");
+        theme::compact_card(ui).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0;
+            self.show_publication_prerequisites(ui);
+            self.show_scope_and_preview_trigger(ui);
+        });
+        if self.plan.is_some() {
+            self.show_plan_card(ui);
         }
+        theme::compact_card(ui).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.rollback_controls(ui);
+        });
+    }
+
+    fn show_publication_prerequisites(&mut self, ui: &mut Ui) {
         if !self.source_selected() {
-            secondary_label(ui, "請至部署總覽開啟設定來源目錄。");
+            self.source_controls(ui);
+            ui.separator();
+        } else if let Some(workspace) = &self.workspace {
+            let root = workspace.source.root();
+            let name = crate::labels::file_name(root);
+            egui::CollapsingHeader::new(format!("設定來源　{name}"))
+                .id_salt(("publication-source", root))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(root.display().to_string()).monospace().small());
+                });
         }
         if self.runtime.is_none() && !self.busy() {
-            secondary_label(ui, "尚未連接管理工具，請至部署總覽重新整理。");
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, "未連接 Harness 管理工具。");
+                let reconnect = if self.source_selected() && !self.dirty() {
+                    add_primary_button(ui, true, primary_button("重新連接", 13.5))
+                } else {
+                    ui.button("重新連接")
+                };
+                if reconnect.clicked() {
+                    self.reload_deployment(ui.ctx());
+                }
+            });
         }
         if self.dirty() {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "編輯器有未儲存的內容。請先儲存或捨棄修改。",
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, "設定檔有未儲存的修改。");
+                if ui.button("返回編輯").clicked() {
+                    self.page = Page::Editor;
+                }
+            });
         }
+    }
+
+    fn show_scope_and_preview_trigger(&mut self, ui: &mut Ui) {
         let mut scope = self.scope;
         ui.add_enabled_ui(!self.busy(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("發布範圍");
+                ui.strong("套用範圍");
                 scope_picker(ui, &mut scope);
             });
         });
         self.set_scope(scope);
-        ui.label(match scope {
+        let desc = match scope {
             Scope::Instructions => "更新四個 CLI 的受管指令。",
             Scope::Skills => "依技能的角色設定同步到對應 CLI。",
             Scope::Configuration => "套用四個 CLI 的完整設定，包含 MCP、指令與技能。",
-        });
+        };
+        let preview_label = if self.plan.is_some() { "更新預覽" } else { "預覽變更" };
+        let ready = self.deployment_ready();
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.deployment_ready(), Button::new("預覽變更"))
-                .clicked()
-            {
+            let preview = if ready && !self.plan.as_ref().is_some_and(|p| p.can_apply) {
+                add_primary_button(ui, true, primary_button(preview_label, 13.5))
+            } else {
+                ui.add_enabled(ready, Button::new(preview_label))
+            };
+            if preview.clicked() {
                 self.preview(ui.ctx());
             }
-            let ready = self.deployment_ready() && self.plan.as_ref().is_some_and(|p| p.can_apply);
-            if add_primary_button(ui, ready, primary_button("發布此預覽", 14.0)).clicked() {
-                self.publish(ui.ctx());
-            }
+            secondary_label(ui, desc);
         });
+    }
+
+    fn show_plan_card(&mut self, ui: &mut Ui) {
+        let ready = self.deployment_ready();
+        let mut confirm_apply = false;
         if let Some(plan) = &self.plan {
-            ui.separator();
-            ui.strong(if plan.can_apply {
-                "待發布的變更"
-            } else {
-                "目前無可發布的變更"
+            theme::compact_card(ui).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.strong(if plan.can_apply {
+                    "即將套用的變更"
+                } else {
+                    "設定已是最新"
+                });
+                theme::recessed_box(ui, 8).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("套用工具　{}", plan.tool_names()));
+                        ui.separator();
+                        ui.label(format!("變更位置　{} 個", plan.change_count));
+                    });
+                });
+                if ready
+                    && plan.can_apply
+                    && add_primary_button(ui, true, primary_button("確認套用", 13.5)).clicked()
+                {
+                    confirm_apply = true;
+                }
+                let details = match plan.warning_count {
+                    0 => "查看變更明細".to_owned(),
+                    n => format!("查看 {n} 則提醒與變更明細"),
+                };
+                egui::CollapsingHeader::new(details)
+                    .id_salt(("publication-details", &plan.hash))
+                    .show(ui, |ui| {
+                        theme::recessed_box(ui, 8).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(&plan.summary).monospace().size(12.5));
+                        });
+                    });
             });
-            if !plan.hash.is_empty() {
-                secondary_label(ui, &format!("預覽識別碼　{}", plan.hash));
-            }
-            ui.label(RichText::new(&plan.summary).monospace());
         }
-        ui.add_space(12.0);
-        ui.separator();
-        self.rollback_controls(ui);
+        if confirm_apply {
+            self.publish(ui.ctx());
+        }
     }
 
     fn rollback_controls(&mut self, ui: &mut Ui) {
-        let open = !self.receipt.is_empty();
-        egui::CollapsingHeader::new("交易收據與回退")
-            .default_open(open)
-            .show(ui, |ui| {
-                ui.add_enabled_ui(!self.busy(), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("收據類型");
-                        scope_picker(ui, &mut self.receipt_scope);
-                    });
-                    ui.add(
-                        TextEdit::singleline(&mut self.receipt)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("貼上交易收據的完整路徑"),
-                    );
+        egui::CollapsingHeader::new("發布紀錄與還原").show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.add_enabled_ui(!self.busy(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("收據類型");
+                    scope_picker(ui, &mut self.receipt_scope);
                 });
-                if self.receipt_scope == Scope::Configuration {
-                    secondary_label(
-                        ui,
-                        "目前管理工具僅支援回退最新一筆完整配置。桌面版可回看收據路徑。",
-                    );
-                    return;
+                if let Some(hash) = self
+                    .plan
+                    .as_ref()
+                    .map(|p| &p.hash)
+                    .filter(|hash| !hash.is_empty())
+                {
+                    secondary_label(ui, &format!("預覽識別碼　{hash}"));
                 }
-                let path = PathBuf::from(&self.receipt);
-                let ready =
-                    self.runtime.is_some() && !self.should_hold_window() && path.is_absolute();
-                if ui.add_enabled(ready, Button::new("依收據回退…")).clicked() {
-                    self.confirm = Some(Confirmation::Rollback(self.receipt_scope, path));
+                if ui.button("選擇收據檔…").clicked() {
+                    self.submit(ui.ctx(), "正在選擇收據", || {
+                        let picked = crate::platform::choose_harness_receipt()
+                            .map_err(anyhow::Error::msg)?;
+                        Ok(picked.map_or(Outcome::Cancelled, Outcome::ReceiptSelected))
+                    });
                 }
+                ui.add(
+                    TextEdit::singleline(&mut self.receipt)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("貼上交易收據的完整路徑"),
+                );
             });
+            if self.receipt_scope == Scope::Configuration {
+                secondary_label(
+                    ui,
+                    "目前管理工具僅支援回退最新一筆完整配置。桌面版可回看收據路徑。",
+                );
+                return;
+            }
+            let path = PathBuf::from(&self.receipt);
+            let ready = self.runtime.is_some() && !self.should_hold_window() && path.is_absolute();
+            if ui.add_enabled(ready, Button::new("還原這次變更…")).clicked() {
+                self.confirm = Some(Confirmation::Rollback(self.receipt_scope, path));
+            }
+        });
     }
 
     fn confirmation(&mut self, ctx: &egui::Context) {
@@ -460,17 +709,18 @@ impl HarnessApp {
                     "捨棄修改"
                 }
                 Confirmation::Rollback(scope, path) => {
-                    ui.heading("回退這次本機部署？");
+                    ui.heading("還原這次套用的變更？");
                     ui.label(format!("{}交易收據", scope_name(*scope)));
                     ui.label(path.display().to_string());
-                    "回退此部署"
+                    "確認還原"
                 }
             };
-            ui.horizontal(|ui| {
-                if ui.button("取消").clicked() {
-                    Some(false)
-                } else if ui.button(button).clicked() {
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(button).clicked() {
                     Some(true)
+                } else if ui.button("取消").clicked() {
+                    Some(false)
                 } else {
                     None
                 }
@@ -489,10 +739,51 @@ impl HarnessApp {
     }
 }
 
-fn scope_picker(ui: &mut Ui, selected: &mut Scope) {
-    for scope in [Scope::Instructions, Scope::Skills, Scope::Configuration] {
-        ui.selectable_value(selected, scope, scope_name(scope));
+fn show_workspace_switcher(ui: &mut Ui, current: Page, settings_page: Page, selected: &mut Page) {
+    let settings_target = if current.is_settings() { current } else { settings_page };
+    let mut pick = current;
+    let options = [
+        (Page::Notes, "筆記", "⌘1"),
+        (Page::Backup, "備份", "⌘2"),
+        (settings_target, "Harness 設定", ""),
+    ];
+    segmented(ui, &mut pick, &options);
+    if pick != current {
+        *selected = pick;
     }
+}
+
+fn show_notice_banner(ui: &mut Ui, notice: &Notice) {
+    let colors = theme::of(ui);
+    let (fill, border, fg) = if notice.error {
+        let err = ui.visuals().error_fg_color;
+        (theme::tint(err, ui), err.gamma_multiply(0.35), err)
+    } else {
+        (colors.surface, colors.separator, colors.text)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(theme::CONTROL_RADIUS)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ScrollArea::vertical()
+                .id_salt("action-status")
+                .max_height(76.0)
+                .show(ui, |ui| {
+                    ui.colored_label(fg, &notice.text);
+                });
+        });
+}
+
+fn scope_picker(ui: &mut Ui, selected: &mut Scope) {
+    let options = [
+        (Scope::Instructions, scope_name(Scope::Instructions), ""),
+        (Scope::Skills, scope_name(Scope::Skills), ""),
+        (Scope::Configuration, scope_name(Scope::Configuration), ""),
+    ];
+    segmented(ui, selected, &options);
 }
 
 fn scope_name(scope: Scope) -> &'static str {

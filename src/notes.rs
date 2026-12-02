@@ -15,6 +15,8 @@ const SKIPPED_DIRS: &[&str] = &["node_modules", "target"];
 pub struct Note {
     pub path: PathBuf,
     pub title: String,
+    /// Directory shown under the title. Same-named notes include their differing paths.
+    pub folder_label: String,
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
     /// Lower-cased file text used for search.
@@ -56,7 +58,7 @@ pub fn scan_reusing(folders: &[PathBuf], previous: &[FolderNotes]) -> Vec<Folder
         .flat_map(|group| &group.notes)
         .map(|note| (note.path.as_path(), &note.haystack))
         .collect();
-    folders
+    let mut library: Vec<_> = folders
         .iter()
         .map(|folder| {
             let mut notes = Vec::new();
@@ -71,7 +73,53 @@ pub fn scan_reusing(folders: &[PathBuf], previous: &[FolderNotes]) -> Vec<Folder
                 notes,
             }
         })
-        .collect()
+        .collect();
+    label_note_folders(&mut library);
+    library
+}
+
+/// For repeated names, remove the directory prefix common to all their locations.
+/// Compute captions on the scan thread, including notes in different watched roots.
+fn label_note_folders(library: &mut [FolderNotes]) {
+    let mut prefixes: HashMap<String, (PathBuf, bool)> = HashMap::new();
+    let mut first_path_by_stem = HashMap::new();
+    let mut show_extensions = HashSet::new();
+    for note in library.iter().flat_map(|group| &group.notes) {
+        let first = first_path_by_stem.entry(note.path.with_extension("")).or_insert(&note.path);
+        if *first != &note.path {
+            show_extensions.insert((*first).clone());
+            show_extensions.insert(note.path.clone());
+        }
+        let parent = note.path.parent().unwrap_or(Path::new(""));
+        let (prefix, differs) = prefixes.entry(note.title.clone())
+            .or_insert_with(|| (parent.to_path_buf(), false));
+        if parent != *prefix {
+            *differs = true;
+            while !parent.starts_with(&*prefix) {
+                if !prefix.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    for note in library.iter_mut().flat_map(|group| &mut group.notes) {
+        let (prefix, differs) = &prefixes[&note.title];
+        let parent = note.path.parent().unwrap_or(Path::new(""));
+        note.folder_label = if *differs {
+            match parent.strip_prefix(prefix) {
+                Ok(relative) if relative.as_os_str().is_empty() => {
+                    format!("{}（上層）", crate::labels::file_name(parent))
+                }
+                Ok(relative) => relative.display().to_string(),
+                Err(_) => parent.display().to_string(),
+            }
+        } else {
+            crate::labels::file_name(parent)
+        };
+        if show_extensions.contains(&note.path) {
+            note.title = crate::labels::file_name(&note.path);
+        }
+    }
 }
 
 fn walk(dir: &Path, notes: &mut Vec<Note>, previous: &HashMap<&Path, &Arc<str>>) {
@@ -119,7 +167,7 @@ fn read_note(path: PathBuf, previous: Option<&Arc<str>>) -> Note {
         text.clear();
     }
     let title = note_title(&path);
-    let haystack = format!("{}\n{}", title, String::from_utf8_lossy(&text)).to_lowercase();
+    let haystack = format!("{}\n{}", path.display(), String::from_utf8_lossy(&text)).to_lowercase();
     let haystack = match previous {
         Some(previous) if previous.as_ref() == haystack => Arc::clone(previous),
         _ => Arc::from(haystack),
@@ -127,6 +175,7 @@ fn read_note(path: PathBuf, previous: Option<&Arc<str>>) -> Note {
     Note {
         path,
         title,
+        folder_label: String::new(),
         modified,
         created,
         haystack,
@@ -152,7 +201,7 @@ pub fn search_words(query: &str) -> Vec<String> {
     query.to_lowercase().split_whitespace().map(str::to_string).collect()
 }
 
-/// Every word must appear in the title or the text.
+/// Every word must appear in the path or the text.
 pub fn matches(note: &Note, words: &[String]) -> bool {
     words.iter().all(|word| note.haystack.contains(word.as_str()))
 }
@@ -166,7 +215,7 @@ mod tests {
     fn sample(path: &str, created: Option<u64>, modified: Option<u64>) -> Note {
         let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
         Note {
-            path: PathBuf::from(path), title: note_title(Path::new(path)),
+            path: PathBuf::from(path), title: note_title(Path::new(path)), folder_label: String::new(),
             created: created.map(at), modified: modified.map(at), haystack: Arc::from(""),
         }
     }
@@ -243,6 +292,44 @@ mod tests {
         let mut titles: Vec<_> = found[0].notes.iter().map(|n| n.title.clone()).collect();
         titles.sort();
         assert_eq!(titles, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn duplicate_titles_show_the_differing_folders_and_folder_words_find_the_right_note() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        for project in ["first", "second"] {
+            let dir = root.join(project).join("reviews");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("plan.md"), "same words").unwrap();
+        }
+        let library = scan(&[root.to_owned()]);
+        let notes = &library[0].notes;
+        assert_eq!(notes.len(), 2);
+        let matching: Vec<_> = notes.iter().filter(|n| matches(n, &search_words("SECOND PLAN"))).collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].folder_label, "second/reviews");
+        assert_eq!(matching[0].path, root.join("second/reviews/plan.md"));
+    }
+
+    #[test]
+    fn same_stems_in_one_directory_show_their_extensions_even_with_overlapping_roots() {
+        let dir = tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let separate = dir.path().join("separate");
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&separate).unwrap();
+        for name in ["plan.md", "plan.markdown", "readme.md"] {
+            fs::write(shared.join(name), "").unwrap();
+        }
+        fs::write(separate.join("plan.md"), "").unwrap();
+        let library = scan(&[dir.path().to_path_buf(), shared.clone()]);
+        let recent = recent_notes(&library);
+        let title_at = |path: PathBuf| recent.iter().find(|note| note.path == path).unwrap().title.as_str();
+        assert_eq!(title_at(shared.join("plan.md")), "plan.md");
+        assert_eq!(title_at(shared.join("plan.markdown")), "plan.markdown");
+        assert_eq!(title_at(shared.join("readme.md")), "readme");
+        assert_eq!(title_at(separate.join("plan.md")), "plan");
     }
 
     #[test]

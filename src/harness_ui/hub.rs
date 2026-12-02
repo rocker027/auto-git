@@ -2,6 +2,7 @@ use crate::app_ui::NoteSyncApp;
 use crate::config::AppConfig;
 use crate::note_owner::{NoteHost, NoteOwner, Ownership, RunningOwner};
 use crate::scheduler::Scheduler;
+use crate::theme;
 use anyhow::Result;
 use eframe::egui;
 use std::sync::atomic::AtomicBool;
@@ -81,41 +82,52 @@ impl HubWorkspace {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) {
+    pub(super) fn show(&mut self, ctx: &egui::Context, active_tab: crate::tab_bar::Tab) -> Option<crate::tab_bar::Tab> {
         if let Self::Local(notes) = self {
-            notes.show_embedded(ctx);
-            return;
+            let _ = notes.switch_tab(active_tab);
+            notes.show_in_host(ctx);
+            return Some(notes.active_tab());
         }
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("SDLC Hub");
-            match self {
-                Self::Elsewhere {
-                    owner,
-                    activation_error,
-                    ..
-                } => {
-                    ui.label(format!(
-                        "{} 正在管理筆記與 Git 備份。結束該程式後，這個視窗會自動接手。",
-                        owner.label()
-                    ));
-                    if ui.button(format!("顯示 {}", owner.label())).clicked() {
-                        *activation_error = owner.activate().err().map(|e| format!("{e:#}"));
+            let top_space = ((ui.available_height() - 220.0) * 0.35).clamp(20.0, 120.0);
+            ui.add_space(top_space);
+            theme::centered_column(ui, 500.0, |ui| {
+                theme::section_card(ui).inner_margin(24).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.heading("SDLC Hub");
+                    match self {
+                        Self::Elsewhere {
+                            owner,
+                            activation_error,
+                            ..
+                        } => {
+                            ui.label(format!(
+                                "{} 正在管理筆記與 Git 備份。結束該程式後，這個視窗會自動接手。",
+                                owner.label()
+                            ));
+                            if ui.button(format!("顯示 {}", owner.label())).clicked() {
+                                *activation_error =
+                                    owner.activate().err().map(|e| format!("{e:#}"));
+                            }
+                            if let Some(error) = activation_error {
+                                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                            }
+                        }
+                        Self::Unavailable(error) => {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!("無法開啟筆記工作區：{error}"),
+                            );
+                        }
+                        _ => (),
                     }
-                    if let Some(error) = activation_error {
-                        ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                    if ui.button("重新連接").clicked() {
+                        *self = Self::connect();
                     }
-                }
-                Self::Unavailable(error) => {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        format!("無法開啟筆記工作區：{error}"),
-                    );
-                }
-                _ => (),
-            }
-            if ui.button("重新連接").clicked() {
-                *self = Self::connect();
-            }
+                });
+            });
         });
+        None
     }
 }

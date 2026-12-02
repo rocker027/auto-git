@@ -6,7 +6,7 @@ use crate::extra_search::{ExtraSearch, QmdSettings};
 use crate::notes::{self, FolderNotes};
 use crate::scheduler::Scheduler;
 use crate::tab_bar::{tab_after_keys, Tab, TabKeys};
-use crate::theme::{self, CARD_RADIUS, TOUCH};
+use crate::theme::{self, CARD_RADIUS};
 use crate::editor_view::{
     forget_undo, resolve_note_link, show_conflict_banner, show_editor_header, show_preview,
     show_text_editor, toggled_mode, ViewMode,
@@ -31,8 +31,8 @@ mod sidebar;
 
 const RESCAN_EVERY: Duration = Duration::from_secs(10);
 const SEARCH_ID: &str = "note-search";
-/// One gutter on every side; the right side shares it with the document's left margin.
-const SIDEBAR_MARGIN: egui::Margin = egui::Margin { left: 12, right: 8, top: 12, bottom: 12 };
+/// Insets for the sidebar controls and list.
+const SIDEBAR_MARGIN: egui::Margin = egui::Margin { left: 12, right: 12, top: 10, bottom: 10 };
 const DIALOG_TITLE_SIZE: f32 = 20.0;
 
 /// Something waiting on the "save first?" question.
@@ -68,8 +68,9 @@ pub struct NoteSyncApp {
     /// Folders explicitly opened by the user; all start collapsed.
     expanded: HashSet<PathBuf>,
     recent_open: bool,
-    /// Which tab the sidebar shows.
+    /// Active note or backup workspace.
     tab: Tab,
+    requested_tab: Option<Tab>,
     /// Editor, rendered Markdown, or backed-up versions of the open note.
     mode: ViewMode,
     /// The editor was shown last frame; when it comes back it gets the focus back.
@@ -132,6 +133,7 @@ impl NoteSyncApp {
             expanded: HashSet::new(),
             recent_open: true,
             tab: Tab::Notes,
+            requested_tab: None,
             mode: ViewMode::Edit,
             was_editing: true,
             deferred_ime: Vec::new(),
@@ -186,12 +188,6 @@ impl NoteSyncApp {
             self.rescan_queued = false;
             self.rescan();
         }
-    }
-
-    fn is_in_library(&self, path: &Path) -> bool {
-        self.library
-            .iter()
-            .any(|folder| folder.notes.iter().any(|note| note.path == path))
     }
 
     // ---- folders ------------------------------------------------------------
@@ -371,6 +367,16 @@ impl NoteSyncApp {
         }
     }
 
+    fn request_tab(&mut self, target: Tab) {
+        if self.tab == Tab::Notes {
+            // Render the editor before saving so this frame's text and IME events reach it.
+            self.requested_tab = Some(target);
+        } else {
+            // ⌘F needs the Notes search box to exist in this frame to receive focus.
+            self.tab = target;
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let command = egui::Modifiers::COMMAND;
         let (save, toggle_preview, tab_keys) = ctx.input_mut(|input| {
@@ -385,8 +391,11 @@ impl NoteSyncApp {
             )
         });
         // Before the focus request below: the search field is only drawn in the notes tab.
-        self.tab = tab_after_keys(self.tab, tab_keys);
-        if toggle_preview && self.editor.is_some() {
+        let requested_tab = tab_after_keys(self.tab, tab_keys);
+        if requested_tab != self.tab {
+            self.request_tab(requested_tab);
+        }
+        if toggle_preview && self.tab == Tab::Notes && self.editor.is_some() {
             self.mode = toggled_mode(self.mode);
         }
         let can_save = self
@@ -409,16 +418,11 @@ impl NoteSyncApp {
         }
         let clear_undo = std::mem::take(&mut self.clear_undo);
         let Some(editor) = self.editor.as_mut() else {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.35).max(24.0));
-                ui.heading("選擇一則筆記");
-                ui.add_space(8.0);
-                widgets::secondary_label(ui, "從左側列表選取，或按 ⌘F 搜尋。");
-            });
+            show_empty_note_sheet(ui);
             return;
         };
         let mut reload = false;
-        let composing = self.menus.is_none() && editor.is_composing;
+        let composing = editor.is_composing;
         show_editor_header(ui, editor, &mut self.mode);
         if composing {
             self.mode = ViewMode::Edit;
@@ -486,26 +490,66 @@ impl NoteSyncApp {
     // ---- first run ----------------------------------------------------------
 
     fn show_welcome(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() / 2.0 - 60.0).max(24.0));
-            ui.heading("你的筆記，集中在這裡");
-            ui.add_space(8.0);
-            widgets::secondary_label(ui, "加入 Markdown 資料夾，即可編輯、搜尋與自動備份。");
-            ui.add_space(20.0);
-            let button =
-                widgets::primary_button("選擇筆記資料夾…", 15.0).min_size(egui::vec2(200.0, TOUCH));
-            if widgets::add_primary_button(ui, true, button).clicked() {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let top_space = ((ui.available_height() - 290.0) * 0.36).clamp(16.0, 110.0);
+                ui.add_space(top_space);
+                theme::centered_column(ui, 480.0, |ui| {
+                    theme::section_card(ui).inner_margin(28).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        show_welcome_heading(ui);
+                        widgets::secondary_label(
+                            ui,
+                            "可閱讀資料夾內的 Markdown 筆記。自動備份會把檔案變更存成這台 Mac 上的 Git 版本。",
+                        );
+                        if self.config.lock().unwrap().auto_push {
+                            widgets::secondary_label(
+                                ui,
+                                "目前已開啟自動推送，備份也會傳到資料夾設定的 Git 遠端。",
+                            );
+                        }
+                        self.show_welcome_actions(ui);
+                        if let Some(reason) = self.scheduler.backup_blocker() {
+                            ui.colored_label(ui.visuals().error_fg_color, reason);
+                        }
+                        self.show_folder_error(ui);
+                    });
+                });
+            });
+    }
+
+    fn show_welcome_actions(&mut self, ui: &mut egui::Ui) {
+        if let Some(path) = self.unwatched_hub_folder() {
+            theme::recessed_box(ui, 10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(path.display().to_string())
+                            .monospace()
+                            .size(12.5),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                let hub_btn = widgets::primary_button("加入 AI SDLC Hub 備份", 14.0);
+                if widgets::add_primary_button(ui, true, hub_btn).clicked() {
+                    self.add_folder(path);
+                }
+                if ui.button("選擇其他資料夾…").clicked() {
+                    self.pick_and_add_folder();
+                }
+            });
+        } else {
+            ui.add_space(2.0);
+            let choose_btn = widgets::primary_button("選擇資料夾…", 14.0);
+            if widgets::add_primary_button(ui, true, choose_btn).clicked() {
                 self.pick_and_add_folder();
             }
-            self.show_add_hub(ui);
-            if let Some(reason) = self.scheduler.backup_blocker() {
-                ui.colored_label(ui.visuals().error_fg_color, reason);
-            }
-            if !self.folder_error.is_empty() {
-                ui.add_space(8.0);
-                ui.colored_label(ui.visuals().error_fg_color, &self.folder_error);
-            }
-        });
+        }
     }
 
     fn show_unsaved_dialog(&mut self, ctx: &egui::Context) {
@@ -585,40 +629,69 @@ impl NoteSyncApp {
 }
 
 impl NoteSyncApp {
-    /// Sidebar and document sit on one background; the document is a raised card.
-    fn show_panels(&mut self, ctx: &egui::Context) {
-        let background = theme::palette(ctx.style().visuals.dark_mode).background;
+    /// A resizable sidebar and a full-height document pane share the system window.
+    fn show_panels(&mut self, ctx: &egui::Context, line: &crate::status::StatusLine) {
+        let colors = theme::palette(ctx.style().visuals.dark_mode);
         egui::SidePanel::left("notes")
             .resizable(true)
-            .default_width(280.0)
+            .default_width(272.0)
             // Reserve room for the document; its controls wrap independently of the title.
-            .width_range(220.0..=(ctx.screen_rect().width() - 360.0).clamp(220.0, 520.0))
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(background).inner_margin(SIDEBAR_MARGIN))
-            .show(ctx, |ui| self.show_sidebar(ui));
-        // Left is narrower: with the sidebar's right margin it adds up to one gutter.
-        let around_document = egui::Margin { left: 4, right: 12, top: 12, bottom: 12 };
+            .width_range(220.0..=(ctx.screen_rect().width() - 360.0).clamp(220.0, 480.0))
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(colors.background).inner_margin(SIDEBAR_MARGIN))
+            .show(ctx, |ui| self.show_sidebar(ui, line));
+        let doc_margin = egui::Margin { left: 24, right: 24, top: 18, bottom: 16 };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(background).inner_margin(around_document))
+            .frame(egui::Frame::new().fill(colors.surface).inner_margin(doc_margin))
+            .show(ctx, |ui| self.show_editor(ui));
+    }
+
+    fn show_standalone_bar(&mut self, ctx: &egui::Context, line: &crate::status::StatusLine) {
+        let colors = theme::palette(ctx.style().visuals.dark_mode);
+        let bar_margin = egui::Margin { left: 14, right: 14, top: 6, bottom: 6 };
+        egui::TopBottomPanel::top("note-sync-tabs")
+            .frame(egui::Frame::new().fill(colors.background).inner_margin(bar_margin))
+            .show_separator_line(true)
             .show(ctx, |ui| {
-                theme::card(ui).inner_margin(24.0).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    self.show_editor(ui);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(next) = crate::tab_bar::show(ui, self.tab) {
+                        self.request_tab(next);
+                    }
+                    if self.tab == Tab::Notes && line.tone == crate::status::Tone::Problem {
+                        crate::controls::status_pill(ui, &line.text, colors.error);
+                    }
                 });
             });
     }
 
-    fn show_workspace(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_workspace(&mut self, ctx: &egui::Context, show_own_bar: bool) {
         self.handle_shortcuts(ctx);
         self.refresh_editor();
         self.poll_library();
         self.tick_extra_search();
 
+        let colors = theme::palette(ctx.style().visuals.dark_mode);
+        let line = self.status_line();
         let needs_editor = self.menus.is_none() && self.has_unsaved_note();
-        if self.folders().is_empty() && !needs_editor {
-            egui::CentralPanel::default().show(ctx, |ui| self.show_welcome(ui));
+        let has_folders = !self.folders().is_empty();
+        if show_own_bar {
+            self.show_standalone_bar(ctx, &line);
+        }
+        if self.tab == Tab::Backup {
+            let margin = egui::Margin { left: 20, right: 20, top: 14, bottom: 14 };
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(colors.background).inner_margin(margin))
+                .show(ctx, |ui| self.show_backup_workspace(ui, &line));
+        } else if !has_folders && !needs_editor {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(colors.background))
+                .show(ctx, |ui| self.show_welcome(ui));
         } else {
-            self.show_panels(ctx);
+            self.show_panels(ctx, &line);
+        }
+        if let Some(target) = self.requested_tab.take() {
+            self.switch_tab(target);
+            ctx.request_repaint();
         }
         self.show_unsaved_dialog(ctx);
         self.autosave();
@@ -640,7 +713,7 @@ impl eframe::App for NoteSyncApp {
             menus.backup_status.refresh(self.scheduler.last_report().as_ref());
         }
         self.guard_close(ctx);
-        self.show_workspace(ctx);
+        self.show_workspace(ctx, true);
     }
 
     /// Last chance for Dock "Quit" and logout, which skip the close request.
@@ -655,6 +728,54 @@ impl eframe::App for NoteSyncApp {
 /// Searching always shows matches, even inside folders the user closed.
 fn is_folder_open(expanded: &HashSet<PathBuf>, folder: &Path, is_searching: bool) -> bool {
     is_searching || expanded.contains(folder)
+}
+
+fn show_welcome_heading(ui: &mut egui::Ui) {
+    let colors = theme::of(ui);
+    ui.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+        let stroke = egui::Stroke::new(1.5_f32, colors.accent_text);
+        ui.painter().rect_stroke(
+            icon_rect.shrink(1.5),
+            3.0,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let left = icon_rect.left() + 5.0;
+        let right = icon_rect.right() - 5.0;
+        for offset in [-2.5_f32, 1.5] {
+            let line_y = icon_rect.center().y + offset;
+            ui.painter()
+                .line_segment([egui::pos2(left, line_y), egui::pos2(right, line_y)], stroke);
+        }
+        ui.heading("加入筆記資料夾");
+    });
+}
+
+fn show_empty_note_sheet(ui: &mut egui::Ui) {
+    let colors = theme::of(ui);
+    let top_space = ((ui.available_height() - 180.0) * 0.38).clamp(24.0, 180.0);
+    ui.vertical_centered(|ui| {
+        ui.add_space(top_space);
+        let (sheet, _) = ui.allocate_exact_size(egui::vec2(36.0, 44.0), egui::Sense::hover());
+        let stroke = egui::Stroke::new(1.5_f32, colors.separator);
+        ui.painter().rect_filled(sheet, 5.0, colors.subtle);
+        ui.painter()
+            .rect_stroke(sheet, 5.0, stroke, egui::StrokeKind::Inside);
+        for (line_idx, width_ratio) in [(0, 0.55_f32), (1, 0.45), (2, 0.35)] {
+            let line_y = sheet.top() + 13.0 + (line_idx as f32) * 8.0;
+            let left = sheet.left() + 8.0;
+            let right = left + sheet.width() * width_ratio;
+            ui.painter().line_segment(
+                [egui::pos2(left, line_y), egui::pos2(right, line_y)],
+                egui::Stroke::new(1.5_f32, colors.secondary.gamma_multiply(0.55)),
+            );
+        }
+        ui.add_space(12.0);
+        ui.heading("選擇一則筆記");
+        ui.add_space(4.0);
+        widgets::secondary_label(ui, "從左側列表選取，或按 ⌘F 搜尋。");
+    });
 }
 
 #[cfg(test)]

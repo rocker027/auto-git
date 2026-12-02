@@ -81,7 +81,7 @@ fn draft_survives_source_switch_and_save_conflicts() {
         fs::read_to_string(tmp.path().join("core.md")).unwrap(),
         "Saved"
     );
-    assert!(app.notice.as_ref().unwrap().text.contains("尚未發布"));
+    assert!(app.notice.as_ref().unwrap().text.contains("尚未套用"));
 }
 
 #[test]
@@ -213,6 +213,7 @@ fn ime_end_on_another_page_allows_saving_on_return() {
 #[test]
 fn version_overview_renders_without_a_source() {
     let mut app = HarnessApp::empty(None);
+    app.page = Page::Overview;
     app.identity = Some(Identity {
         tool: "tool-label".into(),
         clis: vec![(

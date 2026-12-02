@@ -47,18 +47,23 @@ pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
 
 /// The system folder picker. Ok(None) when the user cancels.
 pub fn choose_folder() -> Result<Option<PathBuf>, String> {
-    choose_folder_with_prompt("選擇筆記資料夾")
+    choose_path("選擇筆記資料夾", false)
 }
 
 /// Select an editable Harness checkout without registering it for backup.
 pub fn choose_harness_folder() -> Result<Option<PathBuf>, String> {
-    choose_folder_with_prompt("選擇 Harness 設定來源")
+    choose_path("選擇 Harness 設定資料夾", false)
 }
 
-fn choose_folder_with_prompt(prompt: &str) -> Result<Option<PathBuf>, String> {
+pub fn choose_harness_receipt() -> Result<Option<PathBuf>, String> {
+    choose_path("選擇發布時產生的收據檔", true)
+}
+
+fn choose_path(prompt: &str, file: bool) -> Result<Option<PathBuf>, String> {
+    let picker = if file { "choose file" } else { "choose folder" };
     let output = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
-        .arg("on run argv\nreturn POSIX path of (choose folder with prompt (item 1 of argv))\nend run")
+        .arg(format!("on run argv\nreturn POSIX path of ({picker} with prompt (item 1 of argv))\nend run"))
         .arg(prompt)
         .output()
         .map_err(|err| format!("無法開啟選擇視窗：{err}"))?;
@@ -67,7 +72,7 @@ fn choose_folder_with_prompt(prompt: &str) -> Result<Option<PathBuf>, String> {
         if error.contains("(-128)") {
             return Ok(None);
         }
-        return Err(format!("無法選擇資料夾：{}", error.trim()));
+        return Err(format!("無法開啟所選項目：{}", error.trim()));
     }
     let text = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
     let trimmed = text.trim();

@@ -90,6 +90,17 @@ struct Change {
     after: Value,
 }
 
+impl Preview {
+    pub(super) fn change_count(&self) -> usize {
+        self.changes.iter().filter(|change| change.changed).count()
+    }
+
+    pub(super) fn warning_count(&self) -> usize {
+        self.warnings.len()
+            + self.skill_changes.values().filter(|c| c.previous_snapshot_unavailable).count()
+    }
+}
+
 pub(super) fn summarize(value: &Value) -> Result<(Preview, String)> {
     let plan: Preview =
         serde_json::from_value(value.clone()).context("無法解讀 harness 發布預覽")?;
@@ -98,19 +109,25 @@ pub(super) fn summarize(value: &Value) -> Result<(Preview, String)> {
         "預覽未提供有效 hash"
     );
     ensure!(!plan.clis.is_empty(), "預覽缺少目標 CLI");
-    let changed: Vec<_> = plan
-        .changes
-        .iter()
-        .filter(|change| change.changed)
-        .collect();
-    ensure!(plan.noop == changed.is_empty(), "預覽狀態與變更清單不符");
+    let changed = plan.change_count();
+    ensure!(plan.noop == (changed == 0), "預覽狀態與變更清單不符");
     let mut summary = format!(
-        "目標  {}\n候選版本  {}\n變更路徑  {} 個\n",
+        "目標  {}\n候選版本  {}\n預覽識別碼  {}\n變更路徑  {} 個\n",
         plan.clis.join("、"),
-        &plan.release_hash[..12],
-        changed.len()
+        plan.release_hash,
+        plan.plan_hash,
+        changed
     );
-    for change in changed {
+    // Put notices ahead of long file lists when the user opens these details.
+    for warning in &plan.warnings {
+        writeln!(summary, "提示  {warning}")?;
+    }
+    for (cli, changes) in &plan.skill_changes {
+        if changes.previous_snapshot_unavailable {
+            writeln!(summary, "提示  {cli} 上次的技能快照無法取得")?;
+        }
+    }
+    for change in plan.changes.iter().filter(|change| change.changed) {
         let action = match (
             change.before["kind"].as_str(),
             change.after["kind"].as_str(),
@@ -134,12 +151,6 @@ pub(super) fn summarize(value: &Value) -> Result<(Preview, String)> {
                 writeln!(summary, "技能 {cli}（{action}）  {}", names.join("、"))?;
             }
         }
-        if changes.previous_snapshot_unavailable {
-            writeln!(summary, "提示  {cli} 上次的技能快照無法取得")?;
-        }
-    }
-    for warning in &plan.warnings {
-        writeln!(summary, "提示  {warning}")?;
     }
     if let Some(blockers) = value
         .get("blockers")

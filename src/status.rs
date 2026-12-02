@@ -42,16 +42,25 @@ pub fn backup_status(state: &BackupState, now: SystemTime) -> StatusLine {
     if state.is_pushing {
         return line(Tone::Quiet, "↑ 正在推送…");
     }
-    if state.is_paused {
-        return line(Tone::Quiet, "‖ 自動備份已暫停");
-    }
     let Some(report) = state.report else {
-        return line(Tone::Quiet, "○ 還沒備份");
+        let text = if state.is_paused {
+            "‖ 自動備份已暫停"
+        } else {
+            "○ 還沒備份"
+        };
+        return line(Tone::Quiet, text);
     };
     if let Some(problem) = first_problem(report) {
         return problem;
     }
     if state.last_saved_at.is_some_and(|saved| saved >= report.started_at) {
+        if state.is_paused {
+            return StatusLine {
+                tone: Tone::Quiet,
+                text: "◔ 已存檔，尚未備份".into(),
+                detail: Some("自動備份已暫停。請按「立即備份」建立版本。".into()),
+            };
+        }
         return StatusLine {
             tone: Tone::Quiet,
             text: "◔ 已存檔，等下次備份".into(),
@@ -346,6 +355,24 @@ mod tests {
         let raw = "git commit failed: Author identity unknown\n*** Please tell me who you are.";
         assert_eq!(failure_text("Notes", raw), "請先設定 Git 的名字和 Email");
         assert_eq!(failure_text("Notes", "spawn git [\"init\"]"), "找不到 Git，請先安裝");
+    }
+
+    #[test]
+    fn pausing_automatic_backups_keeps_the_latest_result_visible() {
+        let now = SystemTime::now();
+        let mut done = report(vec![], now);
+        done.last_commit_at = Some(now);
+        let mut paused = state(Some(&done));
+        paused.is_paused = true;
+        assert_eq!(backup_status(&paused, now).text, "✓ 已備份 · 剛剛");
+        paused.last_saved_at = Some(now);
+        assert_eq!(backup_status(&paused, now).text, "◔ 已存檔，尚未備份");
+
+        let failed = report(vec![("/Notes", FolderBackup::Missing)], now);
+        paused.report = Some(&failed);
+        let status = backup_status(&paused, now);
+        assert_eq!(status.tone, Tone::Problem);
+        assert!(status.detail.unwrap().contains("資料夾不見了"));
     }
 
     #[test]

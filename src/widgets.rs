@@ -1,12 +1,12 @@
-//! Rows of the note list: folder headers, note rows and their right-click menu.
+//! Rows of the note list: folder headers, note rows, ghost buttons and context menus.
 
-use crate::theme::{self, CONTROL_RADIUS, FOCUS_RING, ROW_RADIUS, TOUCH};
+use crate::theme::{self, CONTROL_RADIUS, FOCUS_RING, ROW_RADIUS};
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Color32, FontId, Response, Sense, Stroke, StrokeKind,
     TextStyle, Ui, WidgetInfo, WidgetType,
 };
 
-const ROW_HEIGHT: f32 = 52.0;
+const ROW_HEIGHT: f32 = 46.0;
 const ROW_PADDING: f32 = 10.0;
 
 /// Shared by recent notes, folder rows and search results; right-click never opens the note.
@@ -65,10 +65,12 @@ pub fn secondary_color(ui: &Ui) -> Color32 {
     theme::of(ui).secondary
 }
 
-/// The one action the current screen is about, drawn in the accent color.
+/// The one action the current screen is about, drawn in the accent color without border clutter.
 pub fn primary_button<'a>(text: &str, size: f32) -> egui::Button<'a> {
-    let label = egui::RichText::new(text).size(size).color(theme::ON_ACCENT);
-    egui::Button::new(label).fill(theme::ACCENT)
+    let label = egui::RichText::new(text).size(size).strong().color(theme::ON_ACCENT);
+    egui::Button::new(label)
+        .fill(theme::ACCENT)
+        .stroke(Stroke::NONE)
 }
 
 /// Adds a `primary_button`. Its focus ring is drawn inside, in the label colour:
@@ -77,10 +79,10 @@ pub fn add_primary_button(ui: &mut Ui, is_enabled: bool, button: egui::Button<'_
     let response = ui.add_enabled(is_enabled, button);
     if response.has_focus() {
         let ring = Stroke::new(FOCUS_RING, theme::ON_ACCENT);
-        let inset = 3.0;
+        let inset = 2.5;
         ui.painter().rect_stroke(
             response.rect.shrink(inset),
-            f32::from(CONTROL_RADIUS) - inset,
+            (f32::from(CONTROL_RADIUS) - inset).max(2.0),
             ring,
             StrokeKind::Inside,
         );
@@ -93,16 +95,29 @@ pub fn secondary_label(ui: &mut Ui, text: &str) -> Response {
     ui.label(egui::RichText::new(text).color(secondary_color(ui)))
 }
 
-/// A secondary action as accent text. It keeps the button frame, so hover and
-/// keyboard focus still draw the ring.
+/// Borderless quiet action at rest; reveals hover surface and keyboard focus ring on interaction.
+pub fn add_ghost_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+        visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+        ui.add(egui::Button::new(egui::RichText::new(text).color(color)))
+    })
+    .inner
+}
+
+/// A secondary action as accent text without a resting box outline.
 pub fn quiet_button<'a>(ui: &Ui, text: &str) -> egui::Button<'a> {
     let label = egui::RichText::new(text).color(theme::of(ui).accent_text);
-    egui::Button::new(label).fill(Color32::TRANSPARENT)
+    egui::Button::new(label)
+        .fill(Color32::TRANSPARENT)
 }
 
 /// Folder title in the note list. Click to show or hide its notes.
 pub fn folder_header(ui: &mut Ui, label: &str, is_open: bool) -> Response {
-    let size = vec2(ui.available_width(), TOUCH);
+    let size = vec2(ui.available_width(), 28.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::CollapsingHeader, ui.is_enabled(), is_open, label)
@@ -115,26 +130,37 @@ pub fn folder_header(ui: &mut Ui, label: &str, is_open: bool) -> Response {
     }
     paint_focus_ring(ui, &response);
     let color = secondary_color(ui);
-    paint_chevron(ui, pos2(rect.left() + 14.0, rect.center().y), is_open, color);
-    let font = FontId::proportional(13.0);
-    let galley = ui.fonts(|fonts| fonts.layout_job(single_line(label, font, color, rect.width() - 38.0)));
-    let pos = pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0);
+    paint_chevron(ui, pos2(rect.left() + 11.0, rect.center().y), is_open, color);
+    let font = FontId::proportional(12.5);
+    let galley = ui.fonts(|fonts| {
+        fonts.layout_job(single_line(label, font, color, rect.width() - 32.0))
+    });
+    let pos = pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
     response
 }
 
 /// Thin chevron: pointing down when open, right when closed.
 pub fn paint_chevron(ui: &Ui, center: egui::Pos2, is_open: bool, color: Color32) {
-    let r = 4.0;
+    let r = 3.8;
     let points = if is_open {
-        vec![center + vec2(-r, -r * 0.5), center + vec2(0.0, r * 0.5), center + vec2(r, -r * 0.5)]
+        vec![
+            center + vec2(-r, -r * 0.5),
+            center + vec2(0.0, r * 0.5),
+            center + vec2(r, -r * 0.5),
+        ]
     } else {
-        vec![center + vec2(-r * 0.5, -r), center + vec2(r * 0.5, 0.0), center + vec2(-r * 0.5, r)]
+        vec![
+            center + vec2(-r * 0.5, -r),
+            center + vec2(r * 0.5, 0.0),
+            center + vec2(-r * 0.5, r),
+        ]
     };
-    ui.painter().add(egui::Shape::line(points, Stroke::new(1.6_f32, color)));
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
 }
 
-/// Keyboard focus on a custom-painted row or tile.
+/// Keyboard focus on a custom-painted row.
 pub fn paint_focus_ring(ui: &Ui, response: &Response) {
     if response.has_focus() {
         let stroke = Stroke::new(FOCUS_RING, theme::of(ui).accent_text);
@@ -143,67 +169,105 @@ pub fn paint_focus_ring(ui: &Ui, response: &Response) {
     }
 }
 
-/// Two-line note row keeps titles readable in a narrow sidebar.
+/// Two-line note row keeps titles and folder disambiguation crisp in narrow sidebars.
 pub fn note_row(ui: &mut Ui, title: &str, meta: &str, selected: bool) -> Response {
-    let size = vec2(ui.available_width(), ROW_HEIGHT);
+    let title_font = TextStyle::Body.resolve(ui.style());
+    let meta_font = TextStyle::Small.resolve(ui.style());
+    let (title_height, meta_height) =
+        ui.fonts(|fonts| (fonts.row_height(&title_font), fonts.row_height(&meta_font)));
+    let text_height = title_height + meta_height + 2.0;
+    let size = vec2(ui.available_width(), ROW_HEIGHT.max(text_height + 10.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, title)
+        let name = if meta.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}，{meta}")
+        };
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, name)
     });
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    paint_row_background(ui, &response, selected);
+    paint_note_row_surface(ui, rect, &response, selected);
     let colors = theme::of(ui);
-    let text_color = if selected { theme::ON_ACCENT } else { colors.text };
-    let meta_color = if selected { theme::ON_ACCENT } else { colors.secondary };
-    let painter = ui.painter();
-    let meta_galley =
-        painter.layout_no_wrap(meta.to_owned(), TextStyle::Small.resolve(ui.style()), meta_color);
-    let title_width = rect.width() - ROW_PADDING * 2.0;
-    let title_galley = ui.fonts(|fonts| {
-        fonts.layout_job(single_line(title, TextStyle::Body.resolve(ui.style()), text_color, title_width))
+    let left_inset = if selected { ROW_PADDING + 3.0 } else { ROW_PADDING };
+    let width = rect.width() - left_inset - ROW_PADDING;
+    let (title_galley, meta_galley) = ui.fonts(|fonts| {
+        (
+            fonts.layout_job(single_line(title, title_font, colors.text, width)),
+            fonts.layout_job(single_line(meta, meta_font, colors.secondary, width)),
+        )
     });
-    let title_pos = pos2(rect.left() + ROW_PADDING, rect.top() + 8.0);
-    let meta_pos = pos2(
-        rect.left() + ROW_PADDING,
-        rect.bottom() - meta_galley.size().y - 8.0,
-    );
-    painter.galley(title_pos, title_galley, text_color);
-    painter.galley(meta_pos, meta_galley, meta_color);
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let title_pos = pos2(rect.left() + left_inset, rect.center().y - text_height / 2.0);
+    let meta_pos = title_pos + vec2(0.0, title_height + 2.0);
+    painter.galley(title_pos, title_galley, colors.text);
+    painter.galley(meta_pos, meta_galley, colors.secondary);
     response
 }
 
-fn paint_row_background(ui: &Ui, response: &Response, selected: bool) {
-    let fill = if selected {
-        Some(theme::ACCENT)
+fn paint_note_row_surface(ui: &Ui, rect: egui::Rect, response: &Response, selected: bool) {
+    let colors = theme::of(ui);
+    if selected {
+        ui.painter().rect_filled(rect, ROW_RADIUS, colors.text_selection);
+        let indicator_x = rect.left() + 3.5;
+        ui.painter().line_segment(
+            [
+                pos2(indicator_x, rect.top() + 7.0),
+                pos2(indicator_x, rect.bottom() - 7.0),
+            ],
+            Stroke::new(2.5_f32, colors.accent_text),
+        );
     } else if response.hovered() {
-        Some(theme::of(ui).hover)
-    } else {
-        None
-    };
-    if let Some(fill) = fill {
-        ui.painter().rect_filled(response.rect, ROW_RADIUS, fill);
+        ui.painter().rect_filled(rect, ROW_RADIUS, colors.hover);
     }
-    if !response.has_focus() {
-        return;
-    }
-    // On the accent fill of the chosen row the ring is the text colour, so it still shows.
-    let color = if selected { theme::ON_ACCENT } else { theme::of(ui).accent_text };
-    let ring = Stroke::new(FOCUS_RING, color);
-    ui.painter()
-        .rect_stroke(response.rect.shrink(1.0), ROW_RADIUS, ring, StrokeKind::Inside);
+    paint_focus_ring(ui, response);
 }
 
 fn single_line(text: &str, font: FontId, color: Color32, width: f32) -> LayoutJob {
     let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(24.0));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
     job
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_note_row_keeps_both_lines_inside_its_bounds() {
+        let ctx = egui::Context::default();
+        theme::apply_style(&ctx);
+        let title = "an-extremely-long-filename-for-the-same-document";
+        let meta = "release/review/engineering-notes/for-the-workspace · yesterday";
+        let mut row = egui::Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(140.0, 180.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                row = note_row(ui, title, meta, true).rect;
+            });
+        });
+        let bounds = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        assert!(text.galley.elided, "expected {label} to be shortened in {row:?}");
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .expect("both lines of a note row are visible")
+        };
+        let (first, second) = (bounds(title), bounds(meta));
+        assert!(row.contains_rect(first) && row.contains_rect(second));
+        assert!(first.bottom() <= second.top());
+    }
 
     #[test]
     fn recent_header_collapses_and_reopens_without_changing_note_actions() {
@@ -217,33 +281,81 @@ mod tests {
         let mut frame = |events: Vec<egui::Event>| {
             let mut rows = 0;
             let mut chosen = None;
-            let _ = ctx.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 300.0))),
-                events, ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    header = ui.cursor().min + vec2(20.0, 13.0);
-                    chosen = recent_notes(ui, &library, &mut open, |_, _| {
-                        rows += 1;
-                        true
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(300.0, 300.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        header = ui.cursor().min + vec2(20.0, 13.0);
+                        chosen = recent_notes(ui, &library, &mut open, |_, _| {
+                            rows += 1;
+                            true
+                        });
                     });
-                });
-            });
+                },
+            );
             (rows, chosen, open, header)
         };
         let (rows, chosen, _, header) = frame(vec![]);
         assert_eq!(rows, 1);
         assert_eq!(chosen, Some(note.clone()));
-        let click = || vec![
-            egui::Event::PointerMoved(header),
-            egui::Event::PointerButton { pos: header, button: egui::PointerButton::Primary,
-                pressed: true, modifiers: egui::Modifiers::NONE },
-            egui::Event::PointerButton { pos: header, button: egui::PointerButton::Primary,
-                pressed: false, modifiers: egui::Modifiers::NONE },
-        ];
+        let click = || {
+            vec![
+                egui::Event::PointerMoved(header),
+                egui::Event::PointerButton {
+                    pos: header,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: header,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
         let (rows, chosen, open, _) = frame(click());
         assert_eq!((rows, chosen, open), (0, None, false));
         let (rows, chosen, open, _) = frame(click());
         assert_eq!((rows, chosen, open), (1, Some(note), true));
+    }
+
+
+    #[test]
+    fn add_folder_shows_a_ring_with_keyboard_focus() {
+        let ctx = egui::Context::default();
+        theme::apply_style(&ctx);
+        let mut id = egui::Id::NULL;
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let action = ui.add(quiet_button(ui, "＋ 加入資料夾"));
+                id = action.id;
+                rect = action.rect;
+            });
+        });
+        ctx.memory_mut(|m| m.request_focus(id));
+        let focused = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.add(quiet_button(ui, "＋ 加入資料夾"));
+                assert!(response.has_focus());
+            });
+        });
+        assert!(
+            focused.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Rect(painted) =>
+                    painted.rect == rect && painted.stroke.width >= FOCUS_RING,
+                _ => false,
+            }),
+            "No visible focus ring on the folder action"
+        );
     }
 }

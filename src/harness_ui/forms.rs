@@ -1,4 +1,6 @@
 use crate::harness_source::DocumentKind;
+use crate::theme;
+use crate::widgets::add_ghost_button;
 use egui::Ui;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -18,10 +20,13 @@ pub(super) fn settings_form(ui: &mut Ui, kind: DocumentKind, text: &mut String) 
                 return false;
             };
             let mut roles = field.roles;
-            ui.label("適用角色");
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut roles[0], "開發（coding）");
-                ui.checkbox(&mut roles[1], "研究（research）");
+            theme::recessed_box(ui, 12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.strong("適用角色");
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut roles[0], "開發（coding）");
+                    ui.checkbox(&mut roles[1], "研究（research）");
+                });
             });
             if roles == field.roles {
                 return false;
@@ -100,46 +105,49 @@ fn profile_form(ui: &mut Ui, text: &mut String) -> Option<bool> {
     for (name, list) in lists {
         let mut edit = None;
         ui.push_id(&name, |ui| {
-            ui.strong(format!("{name} 角色指令"));
-            for (index, (_, path)) in list.items.iter().enumerate() {
-                ui.push_id(index, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut value = path.clone();
-                        let width = (ui.available_width() - 110.0).max(80.0);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut value)
-                                    .desired_width(width)
-                                    .hint_text("來源內的指令檔相對路徑"),
-                            )
-                            .changed()
-                        {
-                            edit = Some(Edit::Set(index, value));
-                        }
-                        if ui
-                            .add_enabled(index > 0, egui::Button::new("↑"))
-                            .on_hover_text("上移")
-                            .clicked()
-                        {
-                            edit = Some(Edit::Move(index, index - 1));
-                        }
-                        if ui
-                            .add_enabled(index + 1 < list.items.len(), egui::Button::new("↓"))
-                            .on_hover_text("下移")
-                            .clicked()
-                        {
-                            edit = Some(Edit::Move(index, index + 1));
-                        }
-                        if ui.button("移除").clicked() {
-                            edit = Some(Edit::Remove(index));
-                        }
-                    })
-                });
-            }
-            if ui.button("加入指令檔").clicked() {
-                edit = Some(Edit::Add);
-            }
-            ui.add_space(8.0);
+            theme::recessed_box(ui, 12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.strong(format!("{name} 角色指令"));
+                for (index, (_, path)) in list.items.iter().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut value = path.clone();
+                            let width = (ui.available_width() - 126.0).max(80.0);
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut value)
+                                        .desired_width(width)
+                                        .hint_text("來源內的指令檔相對路徑"),
+                                )
+                                .changed()
+                            {
+                                edit = Some(Edit::Set(index, value));
+                            }
+                            if ui
+                                .add_enabled(index > 0, egui::Button::new("↑"))
+                                .on_hover_text("上移")
+                                .clicked()
+                            {
+                                edit = Some(Edit::Move(index, index - 1));
+                            }
+                            if ui
+                                .add_enabled(index + 1 < list.items.len(), egui::Button::new("↓"))
+                                .on_hover_text("下移")
+                                .clicked()
+                            {
+                                edit = Some(Edit::Move(index, index + 1));
+                            }
+                            if add_ghost_button(ui, "移除", ui.visuals().error_fg_color).clicked() {
+                                edit = Some(Edit::Remove(index));
+                            }
+                        })
+                    });
+                }
+                if ui.button("加入指令檔").clicked() {
+                    edit = Some(Edit::Add);
+                }
+            });
         });
         if pending.is_none() {
             pending = edit.map(|edit| (list, edit));

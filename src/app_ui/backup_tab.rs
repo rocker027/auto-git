@@ -1,63 +1,128 @@
-//! The backup tab of the sidebar: the backup state in full, the two switches,
-//! 「立即備份」, and the watched folders. It holds everything the old `⋯` menu did.
+//! Main-pane Git backup workspace: status hero card, schedule, remote sync and folder list.
 
-use super::sidebar::section_label;
 use super::NoteSyncApp;
-use crate::controls;
 use crate::labels::folder_label;
 use crate::status::{StatusLine, Tone};
-use crate::theme::{self, GUTTER, ON_ACCENT, TOUCH};
+use crate::theme;
 use crate::widgets;
-use eframe::egui::{self, Color32, Margin, RichText};
+use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use std::path::Path;
 
-const HEADLINE_SIZE: f32 = 17.0;
-/// Room for the shadow of the cards inside the scroll area.
-const SHADOW_ROOM: Margin = Margin { left: 2, right: 2, top: 2, bottom: 2 };
-const PUSH_HINT: &str = "每次備份後，把版本推送到資料夾已設定的遠端（例如 GitHub）。";
-const REMOVE_HINT: &str = "不再備份這個資料夾，檔案不會被刪除";
+const BACKUP_MAX_WIDTH: f32 = 680.0;
+const FOLDER_INNER_HEIGHT: f32 = 26.0;
+const REMOVE_HINT: &str = "從備份清單移除，資料夾和檔案會保留。";
 
 impl NoteSyncApp {
-    pub(super) fn show_backup_tab(&mut self, ui: &mut egui::Ui, line: &StatusLine) {
+    pub(super) fn show_backup_workspace(&mut self, ui: &mut egui::Ui, line: &StatusLine) {
         egui::ScrollArea::vertical()
-            // Its own id: the notes tab's list must not share a scroll position with this one.
             .id_salt("backup-tab")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Frame::new().inner_margin(SHADOW_ROOM).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = GUTTER;
-                    show_status_card(ui, line);
-                    self.show_switches(ui);
-                    self.show_backup_now(ui);
-                    self.show_folder_error(ui);
+                theme::centered_column(ui, BACKUP_MAX_WIDTH, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    self.show_local_backup_card(ui, line);
+                    self.show_remote_backup_card(ui);
                     self.show_folders_card(ui);
                 });
             });
     }
 
-    /// Two tiles side by side: automatic backup and automatic push.
-    fn show_switches(&mut self, ui: &mut egui::Ui) {
-        let is_paused = self.scheduler.is_paused();
-        let is_push_on = self.config.lock().unwrap().auto_push;
-        let backup_state = if is_paused { "已暫停" } else { "開啟" };
-        let push_state = if is_push_on { "開啟" } else { "關閉" };
-        let (mut backup_clicked, mut push_clicked) = (false, false);
-        ui.columns(2, |columns| {
-            backup_clicked =
-                controls::toggle_tile(&mut columns[0], "自動備份", backup_state, !is_paused).clicked();
-            push_clicked = controls::toggle_tile(&mut columns[1], "自動推送", push_state, is_push_on)
-                .on_hover_text(PUSH_HINT)
-                .clicked();
+    fn show_local_backup_card(&mut self, ui: &mut egui::Ui, line: &StatusLine) {
+        theme::section_card(ui).inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let row_width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                vec2(row_width, 30.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let left_width = (row_width - 96.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(left_width, 30.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(left_width);
+                            ui.label(RichText::new("本機備份").size(16.5).strong());
+                        },
+                    );
+                    self.show_backup_now(ui);
+                },
+            );
+            show_backup_status(ui, line);
+            ui.separator();
+            self.show_schedule_row(ui);
         });
-        if backup_clicked {
-            self.scheduler.set_paused(!is_paused);
-        }
-        if push_clicked {
-            self.set_auto_push(!is_push_on);
-        }
     }
 
-    /// Off by default: pushing sends the notes to another machine.
+    fn show_schedule_row(&mut self, ui: &mut egui::Ui) {
+        let mut automatic = !self.scheduler.is_paused();
+        let seconds = self.config.lock().unwrap().check_interval().as_secs();
+        let interval = if seconds % 60 == 0 {
+            format!("{} 分鐘", seconds / 60)
+        } else {
+            format!("{seconds} 秒")
+        };
+        let caption = if automatic {
+            format!("每 {interval} 檢查一次，有變更就存成本機 Git 版本。")
+        } else {
+            "自動備份已暫停。仍可按「立即備份」。".to_owned()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 24.0;
+            if ui.checkbox(&mut automatic, "自動備份").changed() {
+                self.scheduler.set_paused(!automatic);
+            }
+            ui.label(RichText::new(caption).small().color(widgets::secondary_color(ui)));
+        });
+    }
+
+    fn show_remote_backup_card(&mut self, ui: &mut egui::Ui) {
+        theme::section_card(ui).inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new("遠端備份").size(15.5).strong());
+            let mut push = self.config.lock().unwrap().auto_push;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().interact_size.y = 24.0;
+                if ui.checkbox(&mut push, "自動推送").changed() {
+                    self.set_auto_push(push);
+                }
+                ui.label(
+                    RichText::new("開啟後會將已備份的版本傳到資料夾設定的 Git 遠端。")
+                        .small()
+                        .color(widgets::secondary_color(ui)),
+                );
+            });
+        });
+    }
+
+    fn show_folders_card(&mut self, ui: &mut egui::Ui) {
+        theme::section_card(ui).inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("備份資料夾").size(15.5).strong());
+                ui.add_space(4.0);
+                ui.spacing_mut().interact_size.y = 26.0;
+                self.show_add_hub(ui, false);
+                if ui.button("加入資料夾…").clicked() {
+                    self.pick_and_add_folder();
+                }
+            });
+            self.show_folder_error(ui);
+            let folders = self.folders();
+            if folders.is_empty() {
+                widgets::secondary_label(ui, "尚未加入備份資料夾。");
+                return;
+            }
+            for folder in &folders {
+                if show_folder_row(ui, &folder_label(folder, &folders), folder) {
+                    self.remove_folder(folder);
+                }
+            }
+        });
+    }
+
     fn set_auto_push(&mut self, is_on: bool) {
         if self.update_config(|cfg| cfg.auto_push = is_on) && is_on && !self.scheduler.is_paused() {
             self.scheduler.request_now();
@@ -65,89 +130,106 @@ impl NoteSyncApp {
     }
 
     fn show_backup_now(&mut self, ui: &mut egui::Ui) {
-        let can_back_up = !self.has_unsaved_note()
-            && !self.scheduler.is_running()
-            && !self.folders().is_empty();
-        let button =
-            widgets::primary_button("立即備份", 15.0).min_size(egui::vec2(ui.available_width(), TOUCH));
-        if widgets::add_primary_button(ui, can_back_up, button).clicked() {
-            self.scheduler.request_now();
-        }
-    }
-
-    fn show_folders_card(&mut self, ui: &mut egui::Ui) {
-        let folders = self.folders();
-        let mut removed = None;
-        let mut add_clicked = false;
-        theme::card(ui).inner_margin(6.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            section_label(ui, "資料夾");
-            for folder in &folders {
-                if show_folder_row(ui, &folder_label(folder, &folders), folder) {
-                    removed = Some(folder.clone());
-                }
+        let can_back_up =
+            !self.has_unsaved_note() && !self.scheduler.is_running() && !self.folders().is_empty();
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 28.0;
+            let button = widgets::primary_button("立即備份", 13.5);
+            if widgets::add_primary_button(ui, can_back_up, button).clicked() {
+                self.scheduler.request_now();
             }
-            add_clicked = ui.add(widgets::quiet_button(ui, "＋ 加入資料夾")).clicked();
         });
-        if let Some(folder) = removed {
-            self.remove_folder(&folder);
-        }
-        if add_clicked {
-            self.pick_and_add_folder();
-        }
     }
 }
 
-/// The backup state with its full explanation, which the notes tab only shows on hover.
-fn show_status_card(ui: &mut egui::Ui, line: &StatusLine) {
+fn show_backup_status(ui: &mut egui::Ui, line: &StatusLine) {
     let colors = theme::of(ui);
-    match line.tone {
-        Tone::Good => controls::gradient_card(ui, theme::GRADIENT, |ui| {
-            show_status_text(ui, line, ON_ACCENT, ON_ACCENT);
-        }),
-        Tone::Quiet => show_plain_status(ui, line, colors.surface, colors.text),
-        Tone::Problem => {
-            let color = ui.visuals().error_fg_color;
-            show_plain_status(ui, line, theme::tint(color, ui), color);
-        }
-    }
+    let (dot_color, headline, fill, border) = match line.tone {
+        Tone::Problem => (
+            colors.error,
+            colors.error,
+            theme::tint(colors.error, ui),
+            Stroke::new(1.0_f32, colors.error.gamma_multiply(0.35)),
+        ),
+        Tone::Good => (colors.success, colors.text, colors.subtle, Stroke::NONE),
+        Tone::Quiet => (colors.secondary, colors.text, colors.subtle, Stroke::NONE),
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(border)
+        .corner_radius(theme::CONTROL_RADIUS)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(RichText::new(&line.text).strong().color(headline)).wrap(),
+                    );
+                    if let Some(detail) = &line.detail {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail)
+                                    .small()
+                                    .color(widgets::secondary_color(ui)),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+            });
+        });
 }
 
-fn show_plain_status(ui: &mut egui::Ui, line: &StatusLine, fill: Color32, headline: Color32) {
-    let body = theme::of(ui).text;
-    theme::card(ui).fill(fill).inner_margin(16.0).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        show_status_text(ui, line, headline, body);
-    });
-}
-
-fn show_status_text(ui: &mut egui::Ui, line: &StatusLine, headline: Color32, body: Color32) {
-    ui.spacing_mut().item_spacing.y = 6.0;
-    let text = RichText::new(&line.text).size(HEADLINE_SIZE).color(headline);
-    ui.add(egui::Label::new(text).wrap());
-    if let Some(detail) = &line.detail {
-        ui.add(egui::Label::new(RichText::new(detail).small().color(body)).wrap());
-    }
-}
-
-/// Folder name on the left, 「移除」 on the right. Returns true when removal was asked for.
+/// Fixed-height single-line folder row: folder name and path on the left, 「移除」 on the right.
 fn show_folder_row(ui: &mut egui::Ui, label: &str, folder: &Path) -> bool {
     let error = ui.visuals().error_fg_color;
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let remove = egui::Button::new(RichText::new("移除").color(error)).fill(Color32::TRANSPARENT);
-            let is_removed = ui.add(remove).on_hover_text(REMOVE_HINT).clicked();
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(label).truncate())
-                    .on_hover_text(folder.display().to_string());
-            });
-            is_removed
+    let secondary = widgets::secondary_color(ui);
+    let full_path = folder.display().to_string();
+    theme::recessed_box(ui, 6)
+        .show(ui, |ui| {
+            let total_width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                vec2(total_width, FOLDER_INNER_HEIGHT),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().interact_size.y = FOLDER_INNER_HEIGHT;
+                    let removed = widgets::add_ghost_button(ui, "移除", error)
+                        .on_hover_text(REMOVE_HINT)
+                        .clicked();
+                    let info_width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        vec2(info_width, FOLDER_INNER_HEIGHT),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(info_width);
+                            ui.set_max_width(info_width);
+                            // Long names share the row with the path and the remove button.
+                            let name_width = (info_width * 0.4).min(220.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(name_width, FOLDER_INNER_HEIGHT),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+                                },
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&full_path).monospace().small().color(secondary),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    removed
+                },
+            ).inner
         })
         .inner
-    })
-    .inner
 }
 
 #[cfg(test)]
@@ -155,23 +237,149 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_status_card_shows_the_cause_that_used_to_need_a_hover() {
+    fn the_status_explains_a_failed_push_without_hover() {
         let line = StatusLine {
             tone: Tone::Problem,
-            text: "⚠ 「notes」推送被拒絕".into(),
+            text: "「notes」推送被拒絕".into(),
             detail: Some("遠端有較新的版本，請先 git pull。".into()),
         };
         let ctx = egui::Context::default();
-        let mut card_height = 0.0;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.set_width(196.0);
-                let top = ui.cursor().min.y;
-                show_status_card(ui, &line);
-                card_height = ui.cursor().min.y - top;
+                ui.set_width(540.0);
+                show_backup_status(ui, &line);
             });
         });
-        let headline_only = 16.0 * 2.0 + HEADLINE_SIZE;
-        assert!(card_height > headline_only + 12.0, "detail adds its own lines: {card_height}");
+        for message in [&line.text, line.detail.as_ref().unwrap()] {
+            assert!(crate::app_ui::hub_tests::text_position(&frame, message).is_some());
+        }
+    }
+
+    #[test]
+    fn repeated_long_folder_names_stay_inside_the_list() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(740.0, 500.0));
+        let name = "工程筆記".repeat(15);
+        let folder = Path::new("/notes").join(&name);
+        let frame = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let right_edge = ui.max_rect().right();
+                        for _ in 0..14 {
+                            show_folder_row(ui, &name, &folder);
+                            assert!(ui.min_rect().right() <= right_edge + 1.0);
+                        }
+                    });
+                });
+            },
+        );
+        let remove = crate::app_ui::hub_tests::text_position(&frame, "移除")
+            .expect("the remove button must be visible even with a long folder name");
+        assert!(screen.contains(remove));
+    }
+
+    #[test]
+    fn folder_row_keeps_a_compact_single_line_height_inside_a_scroll_area() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_style(&ctx);
+        let mut row_height = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(640.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let top = ui.cursor().min.y;
+                    let _ = show_folder_row(ui, "工程筆記", Path::new("/Users/demo/notes"));
+                    row_height = ui.cursor().min.y - top;
+                });
+            });
+        });
+        assert!(
+            row_height > 28.0 && row_height <= 50.0,
+            "folder row should not stretch vertically: {row_height}"
+        );
+    }
+
+    #[test]
+    fn central_backup_page_sizes_rows_by_content_for_one_and_multiple_folders() {
+        use crate::config::AppConfig;
+        use crate::scheduler::Scheduler;
+        use crate::tab_bar::Tab;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir().unwrap();
+        let make_app = |count: usize| {
+            let mut folders = Vec::new();
+            for index in 0..count {
+                let dir = temp.path().join(format!("folder-{index}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                folders.push(dir);
+            }
+            let config = Arc::new(Mutex::new(AppConfig {
+                folders,
+                ..AppConfig::default()
+            }));
+            let dirty = Arc::new(AtomicBool::new(false));
+            let scheduler = Scheduler::start(config.clone(), dirty.clone());
+            scheduler.set_paused(true);
+            let mut app = NoteSyncApp::embedded(config, dirty, scheduler);
+            let _ = app.switch_tab(Tab::Backup);
+            app
+        };
+
+        let measure = |count: usize| {
+            let mut app = make_app(count);
+            let ctx = egui::Context::default();
+            crate::theme::apply_style(&ctx);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1040.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.show_in_host(ctx),
+            );
+            let card_rects: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == theme::palette(ctx.style().visuals.dark_mode).surface
+                            && r.rect.width() > 500.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            app.finish_embedded();
+            card_rects
+        };
+
+        let one_folder_cards = measure(1);
+        let four_folder_cards = measure(4);
+        assert_eq!(one_folder_cards.len(), 3, "{one_folder_cards:?}");
+        assert_eq!(four_folder_cards.len(), 3, "{four_folder_cards:?}");
+        let one_folders_height = one_folder_cards[2].height();
+        let four_folders_height = four_folder_cards[2].height();
+        assert!(
+            one_folders_height < 160.0,
+            "single-folder card must not stretch into empty space: {one_folders_height}"
+        );
+        assert!(
+            four_folders_height > one_folders_height + 90.0 && four_folders_height < 340.0,
+            "multi-folder card should grow by row height: 1={one_folders_height}, 4={four_folders_height}"
+        );
     }
 }

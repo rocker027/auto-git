@@ -1,27 +1,22 @@
-//! The sidebar: the tab bar at its bottom, and the notes tab with search,
-//! the backup state and the note list.
+//! Dedicated notes sidebar: search box, single-row backup status shortcut, and folder lists.
 
 use super::{is_folder_open, NoteSyncApp, SEARCH_ID};
 use crate::controls;
-use crate::labels::{folder_label, hit_label};
+use crate::labels::{folder_label, hit_rows};
 use crate::notes::{self, FolderNotes};
 use crate::qmd_ops::SearchHit;
 use crate::status::{self, BackupState, StatusLine, Tone};
-use crate::tab_bar::{self, Tab};
+use crate::tab_bar::Tab;
 use crate::theme::{self, CONTROL_RADIUS};
 use crate::widgets;
 use eframe::egui::{self, Id, Margin, RichText};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Room around a list card for its shadow, and the gap to the next card.
-const LIST_CARD_MARGIN: Margin = Margin { left: 2, right: 2, top: 2, bottom: 10 };
-/// Above the tab bar, and beside and below it for its shadow.
-const TAB_BAR_GAP: f32 = 8.0;
-const TAB_BAR_SHADOW_ROOM: f32 = 2.0;
-const CAPTION_ROW_HEIGHT: f32 = 30.0;
+const CAPTION_ROW_HEIGHT: f32 = 26.0;
 /// The left padding holds the magnifier.
-const SEARCH_MARGIN: Margin = Margin { left: 34, right: 12, top: 12, bottom: 12 };
+const SEARCH_MARGIN: Margin = Margin { left: 28, right: 8, top: 4, bottom: 4 };
 
 /// What the note list is narrowed to this frame.
 struct ListFilter {
@@ -41,26 +36,24 @@ struct ListActions {
 }
 
 impl NoteSyncApp {
-    pub(super) fn show_sidebar(&mut self, ui: &mut egui::Ui) {
-        let line = self.status_line();
-        let (content, bar) = split_for_tab_bar(ui.available_rect_before_wrap());
-        // Content before the bar: the Tab key then walks the sidebar from top to bottom.
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content), |ui| {
-            // A very long error above the list must not be drawn over the tab bar.
-            ui.set_clip_rect(content.intersect(ui.clip_rect()));
-            match self.tab {
-                Tab::Notes => self.show_notes_tab(ui, &line),
-                Tab::Backup => self.show_backup_tab(ui, &line),
-            }
-        });
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
-            if let Some(tab) = tab_bar::show(ui, self.tab) {
-                self.tab = tab;
-            }
-        });
+    pub(super) fn show_sidebar(&mut self, ui: &mut egui::Ui, line: &StatusLine) {
+        self.show_search_field(ui);
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("notes-list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                if show_status_link(ui, line) {
+                    self.request_tab(Tab::Backup);
+                }
+                self.show_folder_error(ui);
+                ui.add_space(2.0);
+                self.show_note_list(ui);
+            });
     }
 
-    fn status_line(&self) -> StatusLine {
+    pub(super) fn status_line(&self) -> StatusLine {
         if let Some(reason) = self.scheduler.backup_blocker() {
             return StatusLine { tone: Tone::Problem, text: reason, detail: None };
         }
@@ -76,20 +69,6 @@ impl NoteSyncApp {
         status::backup_status(&state, SystemTime::now())
     }
 
-    fn show_notes_tab(&mut self, ui: &mut egui::Ui, line: &StatusLine) {
-        self.show_search_field(ui);
-        if show_status_link(ui, line) {
-            self.tab = Tab::Backup;
-        }
-        self.show_add_hub(ui);
-        self.show_folder_error(ui);
-        egui::ScrollArea::vertical()
-            // Its own id: the backup tab must not share a scroll position with this list.
-            .id_salt("notes-list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.show_note_list(ui));
-    }
-
     pub(super) fn show_folder_error(&self, ui: &mut egui::Ui) {
         if !self.folder_error.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &self.folder_error);
@@ -97,8 +76,8 @@ impl NoteSyncApp {
     }
 
     fn show_search_field(&mut self, ui: &mut egui::Ui) {
-        let response = show_search_box(ui, &mut self.query).on_hover_text("搜尋名稱與內容 · ⌘F");
-        // egui drops focus on Esc in the same frame, so lost_focus counts too.
+        let response =
+            show_search_box(ui, &mut self.query).on_hover_text("搜尋檔名、資料夾或內容 · ⌘F");
         let was_focused = response.has_focus() || response.lost_focus();
         if was_focused && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.query.clear();
@@ -115,27 +94,25 @@ impl NoteSyncApp {
         };
         let mut actions = ListActions::default();
         if !filter.is_searching {
-            self.show_recent_card(ui, &mut actions);
+            self.show_recent(ui, &mut actions);
         }
         for group in &self.library {
-            self.show_folder_card(ui, group, &filter, &mut actions);
+            self.show_folder(ui, group, &filter, &mut actions);
         }
         actions.shown += self.show_extra_hits(ui, &mut actions.chosen);
         self.show_list_footer(ui, &filter, &mut actions);
         self.apply_list_actions(actions);
     }
 
-    fn show_recent_card(&mut self, ui: &mut egui::Ui, actions: &mut ListActions) {
+    fn show_recent(&mut self, ui: &mut egui::Ui, actions: &mut ListActions) {
         let mut is_open = self.recent_open;
-        actions.chosen = list_card(ui, |ui| {
-            widgets::recent_notes(ui, &self.library, &mut is_open, |ui, note| {
-                self.note_row(ui, &note.path, &note.title, note.updated_at())
-            })
+        actions.chosen = widgets::recent_notes(ui, &self.library, &mut is_open, |ui, note| {
+            self.note_row(ui, &note.path, &note.title, &note.folder_label, note.updated_at())
         });
         self.recent_open = is_open;
     }
 
-    fn show_folder_card(
+    fn show_folder(
         &self,
         ui: &mut egui::Ui,
         group: &FolderNotes,
@@ -152,17 +129,16 @@ impl NoteSyncApp {
         }
         actions.shown += matching.len();
         let is_open = is_folder_open(&self.expanded, &group.folder, filter.is_searching);
-        list_card(ui, |ui| {
-            show_folder_header(ui, group, filter, is_open, actions);
-            if !is_open {
-                return;
-            }
+        ui.add_space(4.0);
+        ui.separator();
+        show_folder_header(ui, group, filter, is_open, actions);
+        if is_open {
             for note in matching {
-                if self.note_row(ui, &note.path, &note.title, note.modified) {
+                if self.note_row(ui, &note.path, &note.title, &note.folder_label, note.modified) {
                     actions.chosen = Some(note.path.clone());
                 }
             }
-        });
+        }
     }
 
     /// Returns true when clicked.
@@ -171,6 +147,7 @@ impl NoteSyncApp {
         ui: &mut egui::Ui,
         path: &Path,
         title: &str,
+        folder: &str,
         modified: Option<SystemTime>,
     ) -> bool {
         let open = self.editor.as_ref().filter(|e| e.path == path);
@@ -178,48 +155,57 @@ impl NoteSyncApp {
             Some(editor) if editor.is_dirty() => format!("● {title}"),
             _ => title.to_string(),
         };
-        let meta = modified
+        let age = modified
             .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .map(status::time_ago)
-            .unwrap_or_default();
+            .map(status::time_ago);
+        let meta = age.map_or_else(|| folder.to_owned(), |age| format!("{folder} · {age}"));
         let row = widgets::note_row(ui, &title, &meta, open.is_some());
         widgets::note_context_menu(&row, path);
         row.on_hover_text(path.display().to_string()).clicked()
     }
 
     fn show_extra_hits(&self, ui: &mut egui::Ui, chosen: &mut Option<PathBuf>) -> usize {
-        let hits: Vec<&SearchHit> = self
-            .extra
-            .hits()
+        let results = self.extra.hits();
+        if results.is_empty() {
+            return 0;
+        }
+        let mut outside: HashSet<_> = results.iter().map(|hit| &hit.file).collect();
+        for note in self.library.iter().flat_map(|folder| &folder.notes) {
+            outside.remove(&note.path);
+        }
+        let hits: Vec<&SearchHit> = results
             .iter()
-            .filter(|hit| !self.is_in_library(&hit.file))
+            .filter(|hit| outside.contains(&hit.file))
             .collect();
         if hits.is_empty() {
             return 0;
         }
-        let all: Vec<SearchHit> = hits.iter().map(|hit| (*hit).clone()).collect();
-        list_card(ui, |ui| {
-            section_label(ui, "其他地方");
-            for hit in &hits {
-                if self.note_row(ui, &hit.file, &hit_label(hit, &all), None) {
-                    *chosen = Some(hit.file.clone());
-                }
+        ui.add_space(4.0);
+        ui.separator();
+        section_label(ui, "其他地方");
+        for (hit, (heading, folder)) in hits.iter().zip(hit_rows(&hits)) {
+            if self.note_row(ui, &hit.file, &heading, &folder, None) {
+                *chosen = Some(hit.file.clone());
             }
-        });
+        }
         hits.len()
     }
 
     fn show_list_footer(&self, ui: &mut egui::Ui, filter: &ListFilter, actions: &mut ListActions) {
         if filter.is_searching && actions.shown == 0 && !self.extra.is_busy() {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("沒有符合的筆記").color(widgets::secondary_color(ui))));
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("沒有符合的筆記").color(widgets::secondary_color(ui)))
+            });
         }
         if let Some(failure) = &self.extra.failure {
             ui.label(RichText::new("其他地方的搜尋失敗").color(widgets::secondary_color(ui)))
                 .on_hover_text(failure);
         }
         if !filter.is_searching {
-            actions.add_folder = ui.add(widgets::quiet_button(ui, "＋ 加入資料夾")).clicked();
+            ui.add_space(4.0);
+            actions.add_folder =
+                widgets::add_ghost_button(ui, "＋ 加入資料夾", theme::of(ui).accent_text).clicked();
         }
     }
 
@@ -273,12 +259,10 @@ fn show_search_box(ui: &mut egui::Ui, query: &mut String) -> egui::Response {
         .id(Id::new(SEARCH_ID))
         .hint_text(hint)
         .margin(SEARCH_MARGIN)
-        // The row height depends on the font, so the touch height is set here, not by the margin.
         .min_size(egui::vec2(0.0, theme::TOUCH))
         .vertical_align(egui::Align::Center)
         .desired_width(f32::INFINITY);
     let response = ui.add(field);
-    // egui reports the text area only; the painted field is larger by its margin.
     let field_rect = response.rect + SEARCH_MARGIN;
     controls::paint_search_icon(ui, search_icon_center(field_rect));
     if response.has_focus() {
@@ -291,21 +275,13 @@ fn show_search_box(ui: &mut egui::Ui, query: &mut String) -> egui::Response {
 
 /// In the middle of the field's left padding, clear of the text.
 fn search_icon_center(field_rect: egui::Rect) -> egui::Pos2 {
-    egui::pos2(field_rect.left() + f32::from(SEARCH_MARGIN.left) / 2.0, field_rect.center().y)
+    egui::pos2(
+        field_rect.left() + f32::from(SEARCH_MARGIN.left) / 2.0,
+        field_rect.center().y,
+    )
 }
 
-/// Splits the sidebar into the tab content and, at its bottom, the tab bar.
-fn split_for_tab_bar(sidebar: egui::Rect) -> (egui::Rect, egui::Rect) {
-    let bar_top = (sidebar.bottom() - TAB_BAR_SHADOW_ROOM - tab_bar::HEIGHT).max(sidebar.top());
-    let mut content = sidebar;
-    content.max.y = (bar_top - TAB_BAR_GAP).max(sidebar.top());
-    let bar_max = sidebar.max - egui::vec2(TAB_BAR_SHADOW_ROOM, TAB_BAR_SHADOW_ROOM);
-    let bar = egui::Rect::from_min_max(egui::pos2(sidebar.left() + TAB_BAR_SHADOW_ROOM, bar_top), bar_max);
-    (content, bar)
-}
-
-/// The backup state in one row; a click opens the backup tab. Returns true when clicked.
-/// A problem is wrapped instead of cut off, so its cause is always readable.
+/// The backup state in one row; a click opens the backup destination.
 fn show_status_link(ui: &mut egui::Ui, line: &StatusLine) -> bool {
     let hint = line.detail.as_deref().unwrap_or("查看備份");
     let row = if line.tone == Tone::Problem {
@@ -316,27 +292,13 @@ fn show_status_link(ui: &mut egui::Ui, line: &StatusLine) -> bool {
     row.on_hover_text(hint).clicked()
 }
 
-/// One group of the note list: a card with tightly stacked rows.
-fn list_card<R>(ui: &mut egui::Ui, add_rows: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    theme::card(ui)
-        .inner_margin(6.0)
-        .outer_margin(LIST_CARD_MARGIN)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            add_rows(ui)
-        })
-        .inner
-}
-
-/// Small heading of a card that has no folder header of its own.
+/// Heading for search results outside the watched folders.
 pub(super) fn section_label(ui: &mut egui::Ui, text: &str) {
     let color = widgets::secondary_color(ui);
     caption_row(ui, |ui| ui.label(RichText::new(text).small().color(color)));
 }
 
-/// A text-only row inside a card, indented like the rows around it.
-/// Lower than a clickable row: nothing here takes a click.
+/// A text-only caption aligned with the list.
 fn caption_row(ui: &mut egui::Ui, add_text: impl FnOnce(&mut egui::Ui) -> egui::Response) {
     let size = egui::vec2(ui.available_width(), CAPTION_ROW_HEIGHT);
     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -352,11 +314,18 @@ mod tests {
     /// The sidebar's narrowest inner width.
     const NARROW: f32 = 196.0;
 
-    fn status_link_frame(ctx: &egui::Context, line: &StatusLine, events: Vec<egui::Event>) -> (bool, f32) {
+    fn status_link_frame(
+        ctx: &egui::Context,
+        line: &StatusLine,
+        events: Vec<egui::Event>,
+    ) -> (bool, f32) {
         let mut clicked = false;
         let mut height = 0.0;
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(NARROW, 420.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(NARROW, 420.0),
+            )),
             events,
             ..Default::default()
         };
@@ -366,7 +335,6 @@ mod tests {
                 .show(ctx, |ui| {
                     let top = ui.cursor().min.y;
                     clicked = show_status_link(ui, line);
-                    // The panel itself fills the screen, so measure what the row took.
                     height = ui.cursor().min.y - top - ui.spacing().item_spacing.y;
                 });
         });
@@ -390,7 +358,10 @@ mod tests {
         let mut text_area = egui::Rect::NOTHING;
         let mut panel_left = 0.0;
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(NARROW, 420.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(NARROW, 420.0),
+            )),
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
@@ -403,27 +374,24 @@ mod tests {
         });
         let field = text_area + SEARCH_MARGIN;
         let icon = search_icon_center(field);
-        // The magnifier reaches 6 points right of its centre and 6.5 left of it.
-        assert!(icon.x + 6.0 < text_area.left(), "icon {icon:?} vs text {text_area:?}");
+        assert!(
+            icon.x + 6.0 < text_area.left(),
+            "icon {icon:?} vs text {text_area:?}"
+        );
         assert!(icon.x - 6.5 > field.left());
-        assert!((field.left() - panel_left).abs() < 0.5, "the field starts at the panel edge");
+        assert!(
+            (field.left() - panel_left).abs() < 0.5,
+            "the field starts at the panel edge"
+        );
         assert!(field.height() >= theme::TOUCH, "{}", field.height());
     }
 
-    #[test]
-    fn the_tab_bar_keeps_its_height_and_the_content_gets_the_rest_at_the_smallest_window() {
-        // Sidebar inner area at 640×420: 200 wide, 396 high.
-        let sidebar = egui::Rect::from_min_size(egui::pos2(12.0, 12.0), egui::vec2(200.0, 396.0));
-        let (content, bar) = split_for_tab_bar(sidebar);
-        assert_eq!(bar.height(), tab_bar::HEIGHT);
-        assert!(content.bottom() < bar.top(), "no overlap");
-        assert!(sidebar.contains_rect(content) && sidebar.contains_rect(bar));
-        // Search field, status row and at least three note rows still fit above the bar.
-        assert!(content.height() >= theme::TOUCH * 2.0 + 52.0 * 3.0, "{}", content.height());
-    }
-
     fn line(tone: Tone, text: &str) -> StatusLine {
-        StatusLine { tone, text: text.into(), detail: None }
+        StatusLine {
+            tone,
+            text: text.into(),
+            detail: None,
+        }
     }
 
     #[test]
@@ -445,8 +413,10 @@ mod tests {
         let (_, short_height) = status_link_frame(&ctx, &short, vec![]);
         let (_, long_height) = status_link_frame(&ctx, &long, vec![]);
         assert!(short_height >= theme::TOUCH, "{short_height}");
-        assert!(long_height > short_height * 2.0, "wrapped onto more lines: {long_height}");
-        // On the text itself: the label must not swallow the click.
+        assert!(
+            long_height > short_height * 2.0,
+            "wrapped onto more lines: {long_height}"
+        );
         let (clicked, _) = status_link_frame(&ctx, &long, click(egui::pos2(40.0, 24.0)));
         assert!(clicked);
     }

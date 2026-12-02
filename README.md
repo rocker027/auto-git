@@ -15,11 +15,11 @@ open "dist/Harness Desktop.app"
 
 ## 操作流程
 
-1. 在「部署總覽」查看管理工具與四個 CLI 的指令、技能版本。括號內是內容快照的短雜湊，同一個發行版號可以有多份快照。
-2. 在「設定來源目錄」選擇可編輯的 Harness Git 工作目錄。第一次會嘗試 `~/Documents/code/ai_coding_labs`，之後記住上次選取的來源。
-3. 在「設定編輯」調整角色指令清單，或編輯清單中的 `.md`、`.mdc`、`.txt` 文件。使用 `skill_routing: "metadata"` 的來源可在技能表單勾選適用角色。舊版來源依 `profiles/harness.json` 決定發布對象，仍可編輯技能原文。「儲存到來源」與 ⌘S 只寫入來源檔案。
-4. 在「本機發布」選擇指令、技能或完整配置，按「預覽變更」查看受影響的 CLI 與路徑。確認後按「發布此預覽」。若來源或部署目標已變更，請重新預覽。套用後會顯示驗證結果與交易收據。既有 CLI 工作階段要重新開啟，才會載入新配置。
-5. 在「交易收據與回退」選擇交易類型，可用上次收據或貼上較早的收據路徑回退指令或技能。現行管理工具只支援回退最新一筆完整配置；桌面版的指定收據回退適用於指令與技能。
+1. 開啟「Harness 設定」的「目前版本」，查看管理工具與四個 CLI 的指令、技能版本。括號內是內容快照的短雜湊，同一個發行版號可以有多份快照。
+2. 按「選擇設定資料夾…」開啟可編輯的 Harness Git 工作目錄。第一次會嘗試 `~/Documents/code/ai_coding_labs`，之後記住上次選取的來源。
+3. 在「編輯設定」調整角色指令清單，或編輯清單中的 `.md`、`.mdc`、`.txt` 文件。使用 `skill_routing: "metadata"` 的來源可在技能表單勾選適用角色。舊版來源依 `profiles/harness.json` 決定發布對象，仍可編輯技能原文。「儲存設定檔」與 ⌘S 只寫入來源檔案。
+4. 在「套用設定」選擇指令、技能或完整配置，按「預覽變更」查看受影響的 CLI 與路徑。確認後按「確認套用」。若來源或部署目標已變更，請重新預覽。套用後會顯示驗證結果與交易收據。既有 CLI 工作階段要重新開啟，才會載入新配置。
+5. 在「發布紀錄與還原」選擇收據類型，可用上次收據、選擇收據檔或貼上較早的收據路徑回退指令或技能。現行管理工具只支援回退最新一筆完整配置；桌面版的指定收據回退適用於指令與技能。
 
 部署沿用已安裝的 `harness.py` 與預覽 hash。桌面版保留來源的版本標籤，發布本身不遞增版號、不建立 Git commit。App 的來源偏好與收據獨立保存，選擇來源不會啟動 Note Sync 的備份或推送。
 
@@ -27,9 +27,9 @@ open "dist/Harness Desktop.app"
 
 ## SDLC Hub
 
-1. 開啟「SDLC Hub」。沿用 Note Sync 已設定的資料夾。首次使用可按「加入 AI SDLC Hub 備份」，加入 `SDLC_HUB_PATH` 指定的目錄，預設位置是 `~/Documents/code/ai-sdlc-hub`。其他位置可從「＋ 加入資料夾」選取。
-2. 從「筆記」選擇 Markdown 文件即可閱讀排版預覽。用「編輯」修改內容，或用「歷史」查看該檔已提交的版本。切換工作區時會先儲存編輯內容。遇到外部修改時，會留在筆記頁讓你處理。
-3. 從「備份」可暫停自動備份或立即提交。預設每五分鐘檢查一次，切到 Harness 其他頁面仍會執行。Git 自動推送預設關閉，可沿用現有設定或在這裡開啟。
+1. 啟動後會直接顯示「筆記」，頂部工具列可切換「筆記」（⌘1）、「備份」（⌘2）與「Harness 設定」。沿用 Note Sync 已設定的資料夾。首次使用可按「加入 AI SDLC Hub 備份」，加入 `SDLC_HUB_PATH` 指定的目錄，預設位置是 `~/Documents/code/ai-sdlc-hub`。其他位置可從「＋ 加入資料夾」選取。
+2. 從「筆記」左側清單選擇 Markdown 文件即可於右側閱讀排版預覽。用「編輯」修改內容，或用「歷史」查看該檔已提交的版本。切往「備份」或「Harness 設定」時會先儲存編輯內容，返回「筆記」會回到原本開啟的文件；遇到外部修改時，會留在筆記頁讓你處理。
+3. 切到「備份」可在主內容區查看狀態、暫停自動備份、立即提交或管理備份資料夾。預設每五分鐘檢查一次，切到其他頁面仍會執行。Git 自動推送預設關閉，可沿用現有設定或在這裡開啟。
 4. 若舊版 Note Sync 已在執行，「顯示 Note Sync」可回到原視窗。結束獨立版後，Harness Desktop 會自動接手。兩個新版入口共用同一把備份鎖。若之前是從終端機直接執行舊版 `note_sync`，請先結束該程序再開新版。
 
 ## Note Sync 獨立版
@@ -40,7 +40,7 @@ Lightweight macOS menu-bar tool for Markdown note folders:
 - Watch multiple folders and periodically `git add` + `git commit` (`update N files`)
 - Optional auto push, off by default: 「備份」 tab → 「自動推送」. After each backup the current branch is pushed to the upstream it already has (for example `origin/main` on GitHub), whenever it is ahead, so a push that failed is tried again next time. It never forces, pulls, adds a remote or sets an upstream, and sends no tags, submodules or other branches; a folder without an upstream on a remote is only backed up locally. Turning it off also stops the folders not yet pushed in the current run. When the remote has newer commits the push is refused and the status line asks for a `git pull`. The app has no terminal, so Git credentials must already work without a prompt (macOS keychain or an SSH agent); a push is stopped after 120 s
 - `git init` when a folder is not a repo. A folder inside another repo (not its top level) is skipped with a warning, so files outside the folder are never committed
-- Left: a sidebar with two tabs at its bottom, 「筆記」 (⌘1) and 「備份」 (⌘2); the open note stays on the right in both. In 「筆記」, 「最近更新」 shows the newest 30 Markdown notes across watched folders, ordered by the later of creation and modification time, without duplicate paths. This section starts expanded; folder sections start collapsed. Hover a note for its full path; right-click a note to copy its path or reveal it in Finder. Each folder still lists its Markdown notes, newest modified first. Click a folder title to fold or unfold it; searching shows matches in every folder and hides the recent section to avoid duplicate results. The search box filters by name and text as you type; ⌘F jumps to it from either tab. 「＋ 加入資料夾」 is at the end of the list
+- Top switcher: 「筆記」 (⌘1) shows the note list on the left and the open document on the right; 「備份」 (⌘2) opens the full-width backup workspace, and returning to 「筆記」 restores the open note. In 「筆記」, 「最近更新」 shows the newest 30 Markdown notes across watched folders, ordered by the later of creation and modification time, without duplicate paths. This section starts expanded; folder sections start collapsed. Hover a note for its full path; right-click a note to copy its path or reveal it in Finder. Each folder still lists its Markdown notes, newest modified first. Click a folder title to fold or unfold it; searching shows matches in every folder and hides the recent section to avoid duplicate results. The search box filters by name, folder and text as you type; ⌘F jumps to it from either view. 「＋ 加入資料夾」 is at the end of the list
 - Optional: with [`qmd`](https://github.com/tobi/qmd) on PATH, matching notes from other qmd collections appear under 「其他地方」
 - Right: one note open for editing. It saves on its own about 1 s after you stop typing, and before switching notes, closing or quitting; ⌘S saves at once. 「編輯｜預覽｜歷史」 switches between the editor, rendered Markdown (⌘E toggles these two) and the note's backed-up versions. 「歷史」 is read only: pick a version to view it, copy its text, or save it as a new note next to the original; the open note is never changed. Autosave never overwrites a note changed elsewhere and never recreates one moved or deleted elsewhere; it stops and offers the newer version, and waits while an input method is still composing. Unsaved edits pause auto-commit
 - The line below the search box tells whether everything is backed up; click it to open the 「備份」 tab. Its time is when the newest version was made (hover for the last check), and 「已存檔，等下次備份」 means a save is not in a version yet; with auto push on it reads 「已備份並推送」 once every folder has reached its remote, and a failed push shows as a warning while the local version is kept. The 「備份」 tab shows the same state with its full explanation, and holds the 「自動備份」 and 「自動推送」 switches, 「立即備份」, and the watched folders with add and remove

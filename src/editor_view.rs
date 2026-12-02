@@ -1,9 +1,70 @@
-//! Pieces of the editor panel: header, conflict banner, and editor input state.
+//! Pieces of the editor panel: editorial header, conflict banner, and centered document sheet.
 
 use crate::editor::OpenNote;
-use crate::notes;
-use eframe::egui::{self, Id, RichText};
+use crate::labels::file_name;
+use crate::theme;
+use eframe::egui::{self, vec2, Id, RichText, Sense, Stroke};
+use std::path::Path;
 use std::time::Instant;
+
+/// Maximum reading and writing column width inside wide windows.
+const DOC_MAX_WIDTH: f32 = 700.0;
+/// Width at which the title and mode switcher sit comfortably on one row.
+const WIDE_HEADER_WIDTH: f32 = 460.0;
+
+/// TextEdit clears its selection when a navigation control takes focus during IME input.
+pub(crate) struct ComposingField {
+    id: Id,
+    state: Option<egui::text_edit::TextEditState>,
+    events: Vec<egui::Event>,
+}
+
+impl ComposingField {
+    pub(crate) fn capture(ctx: &egui::Context, id: Id) -> Self {
+        let state = egui::text_edit::TextEditState::load(ctx, id);
+        let events = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .filter(|event| matches!(event, egui::Event::Ime(_)))
+                .cloned()
+                .collect()
+        });
+        Self { id, state, events }
+    }
+
+    pub(crate) fn focused(ctx: &egui::Context) -> Option<Self> {
+        let id = ctx.memory(|memory| memory.focused())?;
+        let field = Self::capture(ctx, id);
+        field.state.is_some().then_some(field)
+    }
+
+    pub(crate) fn restore_if_unfocused(
+        self,
+        ctx: &egui::Context,
+        deferred: &mut Vec<egui::Event>,
+    ) -> bool {
+        if ctx.memory(|memory| memory.has_focus(self.id)) {
+            return false;
+        }
+        if let Some(state) = self.state {
+            state.store(ctx, self.id);
+        }
+        ctx.memory_mut(|memory| memory.request_focus(self.id));
+        // TextEdit ignored this frame's events. Replay them once after focus returns.
+        *deferred = self.events;
+        ctx.request_repaint();
+        true
+    }
+}
+
+pub(crate) fn replay_ime(ctx: &egui::Context, deferred: &mut Vec<egui::Event>) {
+    if !deferred.is_empty() {
+        ctx.input_mut(|input| {
+            input.events.splice(..0, deferred.drain(..));
+        });
+    }
+}
 
 /// What the editor panel shows for the open note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,21 +76,79 @@ pub enum ViewMode {
 }
 
 pub fn show_editor_header(ui: &mut egui::Ui, editor: &OpenNote, mode: &mut ViewMode) {
-    ui.add(egui::Label::new(RichText::new(notes::note_title(&editor.path)).heading().strong()).truncate())
-        .on_hover_text(editor.path.display().to_string());
+    theme::centered_column(ui, DOC_MAX_WIDTH, |ui| {
+        if ui.available_width() >= WIDE_HEADER_WIDTH {
+            show_wide_header(ui, editor, mode);
+        } else {
+            show_narrow_header(ui, editor, mode);
+        }
+        if !editor.error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &editor.error);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(10.0);
+    });
+}
+
+fn show_wide_header(ui: &mut egui::Ui, editor: &OpenNote, mode: &mut ViewMode) {
+    ui.horizontal(|ui| {
+        let controls_reserve = 248.0;
+        let title_width = (ui.available_width() - controls_reserve).max(120.0);
+        ui.allocate_ui_with_layout(
+            vec2(title_width, 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(title_width);
+                ui.set_max_width(title_width);
+                show_note_title(ui, editor);
+            },
+        );
+        show_mode_switch(ui, mode);
+        ui.add_space(6.0);
+        show_save_state(ui, editor.is_dirty());
+    });
+}
+
+fn show_narrow_header(ui: &mut egui::Ui, editor: &OpenNote, mode: &mut ViewMode) {
+    show_note_title(ui, editor);
+    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         show_mode_switch(ui, mode);
         ui.add_space(4.0);
-        ui.label(RichText::new(if editor.is_dirty() { "編輯中" } else { "已儲存" }).small().color(crate::widgets::secondary_color(ui)));
+        show_save_state(ui, editor.is_dirty());
     });
-    if !editor.error.is_empty() {
-        ui.colored_label(ui.visuals().error_fg_color, &editor.error);
+}
+
+fn show_note_title(ui: &mut egui::Ui, editor: &OpenNote) {
+    let context = RichText::new(note_context_label(&editor.path))
+        .size(13.0)
+        .color(theme::of(ui).secondary);
+    ui.add(egui::Label::new(context).truncate())
+        .on_hover_text(editor.path.display().to_string());
+}
+
+fn note_context_label(path: &Path) -> String {
+    let file = file_name(path);
+    match path.parent().and_then(Path::file_name) {
+        Some(folder) if !folder.is_empty() => format!("{} / {file}", folder.to_string_lossy()),
+        _ => file,
     }
-    ui.add_space(8.0);
+}
+
+fn show_save_state(ui: &mut egui::Ui, is_dirty: bool) {
+    let colors = theme::of(ui);
+    let dot_color = if is_dirty { colors.warning } else { colors.success };
+    let label = if is_dirty { "編輯中" } else { "已儲存" };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 3.0, dot_color);
+        ui.label(RichText::new(label).small().color(colors.secondary));
+    });
 }
 
 /// 編輯｜預覽｜歷史 switch; ⌘E flips between 編輯 and 預覽.
-/// Kept separate from the title so every mode stays reachable in narrow windows.
 fn show_mode_switch(ui: &mut egui::Ui, mode: &mut ViewMode) {
     let segments = [
         (ViewMode::Edit, "編輯", "⌘E"),
@@ -47,20 +166,23 @@ pub fn toggled_mode(mode: ViewMode) -> ViewMode {
     }
 }
 
-/// The note text editor; records edits for autosave.
+/// The note text editor; records edits for autosave inside a centered reading column.
 pub fn show_text_editor(ui: &mut egui::Ui, editor: &mut OpenNote, editor_id: Id) {
     track_composing(ui, editor);
+    let min_height = ui.available_height().max(180.0);
     let edited: egui::Response = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_sized(
-                ui.available_size(),
-                egui::TextEdit::multiline(&mut editor.text)
-                    .id(editor_id)
-                    .lock_focus(true)
-                    .frame(false)
-                    .font(egui::FontId::proportional(16.0)),
-            )
+            theme::centered_column(ui, DOC_MAX_WIDTH, |ui| {
+                ui.add_sized(
+                    vec2(ui.available_width(), min_height),
+                    egui::TextEdit::multiline(&mut editor.text)
+                        .id(editor_id)
+                        .lock_focus(true)
+                        .frame(false)
+                        .font(egui::FontId::proportional(15.5)),
+                )
+            })
         })
         .inner;
     if edited.changed() {
@@ -74,9 +196,9 @@ pub fn show_text_editor(ui: &mut egui::Ui, editor: &mut OpenNote, editor_id: Id)
 /// Larger notes are not rendered: the viewer lays out the whole text every frame.
 const PREVIEW_MAX_BYTES: usize = 100_000;
 /// Least height of a line, task box or table row in the preview.
-const PREVIEW_ROW_HEIGHT: f32 = 28.0;
-/// Largest heading in the preview; the app's own titles are larger.
-const PREVIEW_HEADING_SIZE: f32 = 22.0;
+const PREVIEW_ROW_HEIGHT: f32 = 22.0;
+/// Heading size for the rendered document, visually dominant over the 13pt context bar.
+const PREVIEW_HEADING_SIZE: f32 = 24.0;
 
 /// Rendered Markdown of the open note. Read only.
 /// Returns the non-web links clicked this frame; they are not opened here.
@@ -86,7 +208,9 @@ pub fn show_preview(
     cache: &mut egui_commonmark::CommonMarkCache,
 ) -> Vec<String> {
     if text.len() > PREVIEW_MAX_BYTES {
-        crate::widgets::secondary_label(ui, "筆記太大，請用編輯模式");
+        theme::centered_column(ui, DOC_MAX_WIDTH, |ui| {
+            crate::widgets::secondary_label(ui, "筆記太大，請用編輯模式");
+        });
         return Vec::new();
     }
     ui.style_mut().url_in_tooltip = true;
@@ -96,13 +220,15 @@ pub fn show_preview(
         .auto_shrink([false, false])
         .show_viewport(ui, |ui, viewport| {
             ui.set_width(viewport.width());
-            show_markdown(ui, cache, text, viewport.width());
+            theme::centered_column(ui, DOC_MAX_WIDTH, |ui| {
+                let col_width = ui.available_width();
+                show_markdown(ui, cache, text, col_width);
+            });
         });
     take_local_links(ui.ctx(), before)
 }
 
-/// The rendered note. It is content, not controls: lines, task boxes and table rows
-/// are sized by their text here, not by the touch height the rest of the app uses.
+/// The preview gives paragraphs, task boxes and table rows document line spacing.
 fn show_markdown(
     ui: &mut egui::Ui,
     cache: &mut egui_commonmark::CommonMarkCache,
@@ -110,11 +236,12 @@ fn show_markdown(
     width: f32,
 ) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-    ui.spacing_mut().item_spacing.y = 8.0;
+    ui.spacing_mut().item_spacing.y = 4.0;
     ui.spacing_mut().interact_size.y = PREVIEW_ROW_HEIGHT;
-    ui.style_mut()
-        .text_styles
-        .insert(egui::TextStyle::Heading, egui::FontId::proportional(PREVIEW_HEADING_SIZE));
+    ui.style_mut().text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(PREVIEW_HEADING_SIZE),
+    );
     egui_commonmark::CommonMarkViewer::new()
         .max_image_width(Some(width as usize))
         .show(ui, cache, text);
@@ -154,7 +281,9 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
         match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
             (b'%', Some(value)) => {
                 out.push(value);
@@ -173,16 +302,17 @@ fn percent_decode(text: &str) -> String {
 /// so the result compares equal to the paths in the note list.
 fn tidy_path(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
-    path.components().fold(std::path::PathBuf::new(), |mut tidy, part| {
-        match part {
-            Component::ParentDir => {
-                tidy.pop();
+    path.components()
+        .fold(std::path::PathBuf::new(), |mut tidy, part| {
+            match part {
+                Component::ParentDir => {
+                    tidy.pop();
+                }
+                Component::CurDir => {}
+                other => tidy.push(other),
             }
-            Component::CurDir => {}
-            other => tidy.push(other),
-        }
-        tidy
-    })
+            tidy
+        })
 }
 
 /// A relative link to another Markdown note, resolved next to the open note.
@@ -207,22 +337,25 @@ pub fn resolve_note_link(note: &std::path::Path, url: &str) -> Option<std::path:
 /// Returns true when the user takes the version from disk.
 pub fn show_conflict_banner(ui: &mut egui::Ui) -> bool {
     let mut reload = false;
-    egui::Frame::new()
-        .fill(crate::theme::tint(ui.visuals().warn_fg_color, ui))
-        .corner_radius(crate::theme::CONTROL_RADIUS)
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("⚠ 這則筆記在別的地方被改過了");
-                reload = ui.button("改用最新版本").clicked();
+    let warn = ui.visuals().warn_fg_color;
+    theme::centered_column(ui, DOC_MAX_WIDTH, |ui| {
+        egui::Frame::new()
+            .fill(theme::tint(warn, ui))
+            .stroke(Stroke::new(1.0_f32, warn.gamma_multiply(0.35)))
+            .corner_radius(theme::CONTROL_RADIUS)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("⚠ 這則筆記在別的地方被改過了");
+                    reload = ui.button("改用最新版本").clicked();
+                });
             });
-        });
-    ui.add_space(8.0);
+        ui.add_space(8.0);
+    });
     reload
 }
 
 /// Follows input-method composition so autosave never writes unpicked candidates.
-/// Read before the TextEdit runs, which drops IME events when focus moves.
 fn track_composing(ui: &egui::Ui, editor: &mut OpenNote) {
     ui.input(|input| {
         for event in &input.events {
@@ -289,7 +422,6 @@ mod tests {
         crate::theme::apply_style(&ctx);
         let mut cache = egui_commonmark::CommonMarkCache::default();
         let mut height = 0.0;
-        // Twice: the viewer measures some rows on the first frame and places them on the next.
         for _ in 0..2 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -328,5 +460,108 @@ mod tests {
         assert!(is_web_link("mailto:a@example.com"));
         assert!(!is_web_link("file:///etc/hosts"));
         assert!(!is_web_link("other.md"));
+    }
+
+
+    #[test]
+    fn document_modes_keep_their_visual_order_at_both_widths() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("每週工作報告.md");
+        std::fs::write(&path, "內容").unwrap();
+        let note = OpenNote::load(&path).unwrap();
+        let ctx = egui::Context::default();
+        theme::apply_style(&ctx);
+        for width in [440.0, 700.0] {
+            let rendered = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show_editor_header(ui, &note, &mut ViewMode::Preview);
+                    });
+                },
+            );
+            let center = |name: &str| {
+                rendered
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == name => {
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect(name)
+            };
+            let [edit, preview, history] = ["編輯", "預覽", "歷史"].map(center);
+            assert!(
+                edit.x < preview.x && preview.x < history.x,
+                "{width}: {edit:?} {preview:?} {history:?}"
+            );
+            assert!(history.x < width && edit.y == history.y);
+        }
+    }
+
+    #[test]
+    fn document_header_shows_quiet_folder_context_subordinate_to_markdown_heading() {
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("工程筆記");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("每週站會.md");
+        std::fs::write(&path, "# 每週站會\n\n本週先完成設定檢查。").unwrap();
+        let note = OpenNote::load(&path).unwrap();
+        let ctx = egui::Context::default();
+        theme::apply_style(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let mut rendered = egui::FullOutput::default();
+        for _ in 0..2 {
+            rendered = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(720.0, 480.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show_editor_header(ui, &note, &mut ViewMode::Preview);
+                        show_preview(ui, &note.text, &mut cache);
+                    });
+                },
+            );
+        }
+        let find_font_and_rect = |label: &str| {
+            rendered
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let size = text.galley.job.sections[0].format.font_id.size;
+                        let color = text.galley.job.sections[0].format.color;
+                        Some((size, color, text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let (context_size, context_color, context_rect) =
+            find_font_and_rect("工程筆記 / 每週站會.md");
+        let (heading_size, heading_color, heading_rect) = find_font_and_rect("每週站會");
+        assert!(context_rect.bottom() < heading_rect.top());
+        assert!(
+            context_size <= 13.5 && heading_size >= 22.0,
+            "context size {context_size} vs H1 size {heading_size}"
+        );
+        assert_eq!(
+            context_color,
+            theme::palette(ctx.style().visuals.dark_mode).secondary
+        );
+        assert_ne!(heading_color, context_color);
     }
 }

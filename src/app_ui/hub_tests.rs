@@ -14,6 +14,18 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn init_repo(repo: &Path) {
+    git(repo, &["init", "-q"]);
+    for (setting, value) in [
+        ("user.name", "Hub Test"),
+        ("user.email", "hub@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", ".git/disabled-test-hooks"),
+    ] {
+        git(repo, &["config", "--local", setting, value]);
+    }
+}
+
 pub(super) fn frame(
     app: &mut NoteSyncApp,
     ctx: &egui::Context,
@@ -22,7 +34,7 @@ pub(super) fn frame(
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
-            egui::vec2(1120.0, 760.0),
+            egui::vec2(740.0, 500.0),
         )),
         events,
         ..Default::default()
@@ -33,7 +45,8 @@ pub(super) fn frame(
 pub(super) fn text_position(frame: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
     frame.shapes.iter().find_map(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.job.text == label => {
-            Some(text.visual_bounding_rect().center())
+            let pos = text.visual_bounding_rect().center();
+            shape.clip_rect.contains(pos).then_some(pos)
         }
         _ => None,
     })
@@ -81,15 +94,7 @@ fn embedded_markdown_review_shows_git_history_and_backs_up_while_away() {
     const CURRENT: &str = "# Reviewed decision\n\n**Approved**";
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().canonicalize().unwrap();
-    git(&repo, &["init", "-q"]);
-    for (setting, value) in [
-        ("user.name", "Hub Test"),
-        ("user.email", "hub@example.invalid"),
-        ("commit.gpgsign", "false"),
-        ("core.hooksPath", ".git/disabled-test-hooks"),
-    ] {
-        git(&repo, &["config", "--local", setting, value]);
-    }
+    init_repo(&repo);
     let file = repo.join("review.md");
     fs::write(&file, OLD).unwrap();
     git(&repo, &["add", "--", "review.md"]);
@@ -145,6 +150,76 @@ fn embedded_markdown_review_shows_git_history_and_backs_up_while_away() {
     assert!(
         text_position(&reopened, CURRENT).is_some(),
         "returning to History should display the newly committed version"
+    );
+    app.scheduler.stop();
+}
+
+#[test]
+fn read_a_named_folder_and_manually_commit_at_the_minimum_window_size() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().canonicalize().unwrap();
+    init_repo(&repo);
+    for (project, document) in [("alpha", "# First decision"), ("beta", "# Second decision")] {
+        let folder = repo.join(project).join("reviews");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("plan.md"), document).unwrap();
+    }
+    let config = Arc::new(Mutex::new(AppConfig {
+        folders: vec![repo.clone()],
+        ..AppConfig::default()
+    }));
+    let dirty = Arc::new(AtomicBool::new(false));
+    let scheduler = Scheduler::start(config.clone(), dirty.clone());
+    scheduler.set_paused(true);
+    let mut app = NoteSyncApp::from_parts(config.clone(), dirty, scheduler, None);
+    let ctx = egui::Context::default();
+    theme::apply_style(&ctx);
+
+    let (first, second) = wait_for("distinct project names for recent plan.md notes", || {
+        let notes = frame(&mut app, &ctx, vec![]);
+        let folder_position = |prefix: &str| {
+            notes.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.starts_with(prefix) => {
+                    let pos = text.visual_bounding_rect().center();
+                    shape.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            })
+        };
+        Some((
+            folder_position("alpha/reviews")?,
+            folder_position("beta/reviews")?,
+        ))
+    });
+    assert_ne!(first, second);
+    click(&mut app, &ctx, second);
+    let note = frame(&mut app, &ctx, vec![]);
+    assert!(text_position(&note, "Second decision").is_some());
+    assert_eq!(
+        app.editor.as_ref().unwrap().path,
+        repo.join("beta/reviews/plan.md")
+    );
+
+    click(&mut app, &ctx, text_position(&note, "備份").unwrap());
+    let settings = frame(&mut app, &ctx, vec![]);
+    assert!(text_position(&settings, "自動備份").is_some());
+    assert!(text_position(&settings, "自動推送").is_some());
+    click(
+        &mut app,
+        &ctx,
+        text_position(&settings, "立即備份").unwrap(),
+    );
+    let report = wait_for("requested local commit", || app.last_backup_report());
+    assert!(matches!(
+        report.folders[0].1,
+        FolderBackup::Done(CommitOutcome::Committed { files: 2, .. })
+    ));
+    assert!(report.pushes.is_empty());
+    assert!(app.scheduler.is_paused());
+    assert!(!config.lock().unwrap().auto_push);
+    assert_eq!(
+        git(&repo, &["show", "HEAD:beta/reviews/plan.md"]),
+        "# Second decision"
     );
     app.scheduler.stop();
 }
