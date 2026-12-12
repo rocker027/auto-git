@@ -1,7 +1,9 @@
 //! Main-pane Git backup workspace: status hero card, schedule, remote sync and folder list.
 
 use super::NoteSyncApp;
+use crate::git_push::PushOutcome;
 use crate::labels::folder_label;
+use crate::scheduler::{BackupReport, FolderPush};
 use crate::status::{StatusLine, Tone};
 use crate::theme;
 use crate::widgets;
@@ -49,6 +51,29 @@ impl NoteSyncApp {
                 },
             );
             show_backup_status(ui, line);
+            if let Some(report) = self.scheduler.last_report() {
+                let roots = self.folders();
+                if roots.len() > 1 && report.folders.iter().map(|(p, _)| p).eq(roots.iter()) {
+                    let local = crate::scheduler::pushable_folders(&report).len();
+                    let pushed = report
+                        .pushes
+                        .iter()
+                        .filter(|(_, r)| {
+                            matches!(
+                                r,
+                                FolderPush::Done(
+                                    PushOutcome::Pushed { .. } | PushOutcome::UpToDate
+                                )
+                            )
+                        })
+                        .count();
+                    ui.small(format!(
+                        "上次本機檢查完成 {local}/{}　遠端完成 {pushed}/{}",
+                        roots.len(),
+                        roots.len()
+                    ));
+                }
+            }
             self.show_ai_panel(ui);
             ui.separator();
             self.show_schedule_row(ui);
@@ -58,13 +83,25 @@ impl NoteSyncApp {
     fn show_schedule_row(&mut self, ui: &mut egui::Ui) {
         let mut automatic = !self.scheduler.is_paused();
         let seconds = self.config.lock().unwrap().check_interval().as_secs();
-        let interval = if seconds % 60 == 0 {
+        let interval = if seconds.is_multiple_of(60) {
             format!("{} 分鐘", seconds / 60)
         } else {
             format!("{seconds} 秒")
         };
         let caption = if automatic {
-            format!("每 {interval} 檢查一次，有變更就存成本機 Git 版本。")
+            let remaining = self
+                .scheduler
+                .last_report()
+                .and_then(|r| r.started_at.elapsed().ok())
+                .map(|elapsed| seconds.saturating_sub(elapsed.as_secs()));
+            match remaining {
+                Some(n)
+                    if n > 0 && !self.scheduler.is_running() && !self.scheduler.is_pushing() =>
+                {
+                    format!("每 {interval} 檢查一次 · 預計 {n} 秒後再檢查")
+                }
+                _ => format!("每 {interval} 檢查一次，有變更就存成本機 Git 版本。"),
+            }
         } else {
             "自動備份已暫停。仍可按「立即備份」。".to_owned()
         };
@@ -73,7 +110,11 @@ impl NoteSyncApp {
             if ui.checkbox(&mut automatic, "自動備份").changed() {
                 self.scheduler.set_paused(!automatic);
             }
-            ui.label(RichText::new(caption).small().color(widgets::secondary_color(ui)));
+            ui.label(
+                RichText::new(caption)
+                    .small()
+                    .color(widgets::secondary_color(ui)),
+            );
         });
     }
 
@@ -89,9 +130,11 @@ impl NoteSyncApp {
                     self.set_auto_push(push);
                 }
                 ui.label(
-                    RichText::new("開啟後會將已備份的版本傳到資料夾設定的 Git 遠端。")
-                        .small()
-                        .color(widgets::secondary_color(ui)),
+                    RichText::new(
+                        "開啟後會推送目前分支的所有待傳提交，包含先前的歷史與非筆記檔案。",
+                    )
+                    .small()
+                    .color(widgets::secondary_color(ui)),
                 );
             });
         });
@@ -111,17 +154,92 @@ impl NoteSyncApp {
                 }
             });
             self.show_folder_error(ui);
-            let folders = self.folders();
+            let config = self.config.lock().unwrap().clone();
+            let folders = config.folders;
+            let report = self.scheduler.last_report();
             if folders.is_empty() {
                 widgets::secondary_label(ui, "尚未加入備份資料夾。");
                 return;
             }
             for folder in &folders {
-                if show_folder_row(ui, &folder_label(folder, &folders), folder) {
-                    self.remove_folder(folder);
-                }
+                ui.push_id(folder, |ui| {
+                    if show_folder_row(ui, &folder_label(folder, &folders), folder) {
+                        self.remove_folder(folder);
+                        return;
+                    }
+                    let scope = if config.notes_only.contains(folder) {
+                        "筆記與附件"
+                    } else {
+                        "整個儲存庫"
+                    };
+                    self.show_folder_result(ui, folder, scope, report.as_ref(), config.auto_push);
+                });
             }
         });
+    }
+
+    fn show_folder_result(
+        &mut self,
+        ui: &mut egui::Ui,
+        folder: &Path,
+        scope: &str,
+        report: Option<&BackupReport>,
+        auto_push: bool,
+    ) {
+        let Some((report, local)) = report.and_then(|r| {
+            r.folders
+                .iter()
+                .find(|(p, _)| p == folder)
+                .map(|(_, result)| (r, result))
+        }) else {
+            ui.small(format!("{scope} · 尚未檢查"));
+            return;
+        };
+        let push = report
+            .pushes
+            .iter()
+            .find(|(p, _)| p == folder)
+            .map(|(_, r)| r);
+        let failure = crate::status::folder_problem(folder, local);
+        let local_label = if failure.is_some() {
+            "本機未完成".to_owned()
+        } else if let Some(age) = report.versions.get(folder).and_then(|t| t.elapsed().ok()) {
+            format!("本機版本 {}", crate::status::time_ago(age))
+        } else {
+            "尚無本機版本".to_owned()
+        };
+        let remote_label = match push {
+            Some(FolderPush::Done(PushOutcome::Pushed { .. })) => "已推送",
+            Some(FolderPush::Done(PushOutcome::UpToDate)) => "遠端無待推送版本",
+            Some(FolderPush::Done(PushOutcome::NoUpstream)) => "未設定上游",
+            Some(FolderPush::Failed(_)) => "推送失敗",
+            None if !auto_push => "自動推送關閉",
+            None if self.scheduler.is_pushing() && failure.is_none() => "等待推送結果",
+            None => "未推送",
+        };
+        ui.small(format!("{scope} · {local_label} · {remote_label}"));
+        if let Some((message, detail)) =
+            failure.or_else(|| push.and_then(|p| crate::push_status::push_problem(folder, p)))
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+            ui.horizontal_wrapped(|ui| {
+                let idle = !self.scheduler.is_running()
+                    && !self.scheduler.is_pushing()
+                    && !self.has_unsaved_note();
+                if matches!(push, Some(FolderPush::Failed(_)))
+                    && auto_push
+                    && ui
+                        .add_enabled(idle, egui::Button::new("重新推送"))
+                        .clicked()
+                {
+                    self.scheduler.retry_push(folder, report.started_at);
+                }
+                self.show_folder_ai(ui, folder, &detail, report.started_at);
+            });
+            ui.collapsing("查看原因", |ui| {
+                ui.add(egui::Label::new(&detail).wrap());
+            });
+        }
     }
 
     fn set_auto_push(&mut self, is_on: bool) {
@@ -131,8 +249,10 @@ impl NoteSyncApp {
     }
 
     fn show_backup_now(&mut self, ui: &mut egui::Ui) {
-        let can_back_up =
-            !self.has_unsaved_note() && !self.scheduler.is_running() && !self.folders().is_empty();
+        let can_back_up = !self.has_unsaved_note()
+            && !self.scheduler.is_running()
+            && !self.scheduler.is_pushing()
+            && !self.folders().is_empty();
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 28.0;
             let button = widgets::primary_button("立即備份", 13.5);
@@ -165,7 +285,8 @@ fn show_backup_status(ui: &mut egui::Ui, line: &StatusLine) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.5, dot_color);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(
@@ -215,12 +336,17 @@ fn show_folder_row(ui: &mut egui::Ui, label: &str, folder: &Path) -> bool {
                                 vec2(name_width, FOLDER_INNER_HEIGHT),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+                                    ui.add(
+                                        egui::Label::new(RichText::new(label).strong()).truncate(),
+                                    );
                                 },
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&full_path).monospace().small().color(secondary),
+                                    RichText::new(&full_path)
+                                        .monospace()
+                                        .small()
+                                        .color(secondary),
                                 )
                                 .truncate(),
                             );
@@ -228,7 +354,8 @@ fn show_folder_row(ui: &mut egui::Ui, label: &str, folder: &Path) -> bool {
                     );
                     removed
                 },
-            ).inner
+            )
+            .inner
         })
         .inner
 }
@@ -264,7 +391,10 @@ mod tests {
         let name = "工程筆記".repeat(15);
         let folder = Path::new("/notes").join(&name);
         let frame = ctx.run(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {

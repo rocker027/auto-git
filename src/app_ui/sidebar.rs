@@ -10,13 +10,69 @@ use crate::tab_bar::Tab;
 use crate::theme::{self, CONTROL_RADIUS};
 use crate::widgets;
 use eframe::egui::{self, Id, Margin, RichText};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const CAPTION_ROW_HEIGHT: f32 = 26.0;
 /// The left padding holds the magnifier.
-const SEARCH_MARGIN: Margin = Margin { left: 28, right: 8, top: 4, bottom: 4 };
+const SEARCH_MARGIN: Margin = Margin {
+    left: 28,
+    right: 8,
+    top: 4,
+    bottom: 4,
+};
+
+#[derive(Default)]
+pub(super) struct SearchCache {
+    recent: Vec<notes::Note>,
+    warnings: usize,
+    details: String,
+    query: Option<String>,
+    matches: HashMap<PathBuf, Vec<usize>>,
+}
+
+impl SearchCache {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn refresh(&mut self, query: &str, library: &[FolderNotes]) {
+        if self.query.is_none() {
+            self.recent = notes::recent_notes(library).into_iter().cloned().collect();
+            let warnings = library.iter().flat_map(|g| &g.notes).filter_map(|note| {
+                note.index_warning
+                    .as_ref()
+                    .map(|reason| (&note.path, reason))
+            });
+            self.warnings = warnings.clone().count();
+            self.details = warnings
+                .take(10)
+                .map(|(path, reason)| format!("{}：{reason}", path.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if self.query.as_deref() == Some(query) {
+            return;
+        }
+        let words = notes::search_words(query);
+        self.matches = library
+            .iter()
+            .map(|group| {
+                (
+                    group.folder.clone(),
+                    group
+                        .notes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, note)| notes::matches(note, &words).then_some(index))
+                        .collect(),
+                )
+            })
+            .collect();
+        self.query = Some(query.to_owned());
+    }
+}
 
 /// What the note list is narrowed to this frame.
 struct ListFilter {
@@ -37,6 +93,9 @@ struct ListActions {
 
 impl NoteSyncApp {
     pub(super) fn show_sidebar(&mut self, ui: &mut egui::Ui, line: &StatusLine) {
+        if ui.button("＋ 新增筆記").clicked() {
+            self.begin_new_note();
+        }
         self.show_search_field(ui);
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
@@ -58,9 +117,17 @@ impl NoteSyncApp {
 
     pub(super) fn status_line(&self) -> StatusLine {
         if let Some(reason) = self.scheduler.backup_blocker() {
-            return StatusLine { tone: Tone::Problem, text: reason, detail: None };
+            return StatusLine {
+                tone: Tone::Problem,
+                text: reason,
+                detail: None,
+            };
         }
-        let report = self.scheduler.last_report();
+        let folders = self.folders();
+        let report = self
+            .scheduler
+            .last_report()
+            .filter(|report| report.folders.iter().map(|(p, _)| p).eq(folders.iter()));
         let state = BackupState {
             report: report.as_ref(),
             is_running: self.scheduler.is_running(),
@@ -95,8 +162,18 @@ impl NoteSyncApp {
             words: notes::search_words(&query),
             is_searching: !query.is_empty(),
         };
+        self.search_cache.refresh(&query, &self.library);
         let mut actions = ListActions::default();
         if !filter.is_searching {
+            let pins = self.config.lock().unwrap().pinned.clone();
+            if !pins.is_empty() {
+                section_label(ui, "釘選");
+                for path in pins {
+                    if self.note_row(ui, &path, &notes::note_title(&path), "釘選筆記", None) {
+                        actions.chosen = Some(path);
+                    }
+                }
+            }
             self.show_recent(ui, &mut actions);
         }
         for group in &self.library {
@@ -104,14 +181,49 @@ impl NoteSyncApp {
         }
         actions.shown += self.show_extra_hits(ui, &mut actions.chosen);
         self.show_list_footer(ui, &filter, &mut actions);
+        if self.scan.is_some() {
+            ui.label("正在更新內容索引…");
+        }
+        let warnings = self.search_cache.warnings;
+        if warnings > 0 {
+            let details = &self.search_cache.details;
+            ui.label(RichText::new(format!("{warnings} 則筆記的內容索引不完整")).small())
+                .on_hover_text(format!("單檔預設索引前 256 KiB，擴大搜尋最多 16 MiB。每輪總讀取上限 128 MiB。無法讀取的檔案只搜尋檔名。\n{details}"));
+            if !self.full_index && ui.button("搜尋完整內容（最多 16 MiB／檔）").clicked()
+            {
+                self.full_index = true;
+                self.rescan();
+            }
+        }
+        if self
+            .library
+            .iter()
+            .any(|g| g.notes.len() >= notes::MAX_NOTES_PER_FOLDER)
+        {
+            ui.label("每個資料夾最多列出 5,000 則，結果可能不完整。");
+        }
         self.apply_list_actions(actions);
     }
 
     fn show_recent(&mut self, ui: &mut egui::Ui, actions: &mut ListActions) {
         let mut is_open = self.recent_open;
-        actions.chosen = widgets::recent_notes(ui, &self.library, &mut is_open, |ui, note| {
-            self.note_row(ui, &note.path, &note.title, &note.folder_label, note.updated_at())
-        });
+        let chosen = widgets::recent_rows(
+            ui,
+            self.search_cache.recent.iter(),
+            &mut is_open,
+            |ui, note| {
+                self.note_row(
+                    ui,
+                    &note.path,
+                    &note.title,
+                    &note.folder_label,
+                    note.updated_at(),
+                )
+            },
+        );
+        if chosen.is_some() {
+            actions.chosen = chosen;
+        }
         self.recent_open = is_open;
     }
 
@@ -122,11 +234,11 @@ impl NoteSyncApp {
         filter: &ListFilter,
         actions: &mut ListActions,
     ) {
-        let matching: Vec<_> = group
-            .notes
-            .iter()
-            .filter(|note| notes::matches(note, &filter.words))
-            .collect();
+        let matching = self
+            .search_cache
+            .matches
+            .get(&group.folder)
+            .map_or(&[][..], Vec::as_slice);
         if filter.is_searching && matching.is_empty() {
             return;
         }
@@ -136,10 +248,29 @@ impl NoteSyncApp {
         ui.separator();
         show_folder_header(ui, group, filter, is_open, actions);
         if is_open {
-            for note in matching {
-                if self.note_row(ui, &note.path, &note.title, &note.folder_label, note.modified) {
+            let row_height = widgets::note_row_height(ui);
+            let height = matching.len() as f32 * (row_height + ui.spacing().item_spacing.y);
+            let start_y = ui.cursor().min.y;
+            let clip = ui.clip_rect();
+            let stride = row_height + ui.spacing().item_spacing.y;
+            let range = visible_note_range(matching.len(), start_y, clip, stride);
+            let first = range.start;
+            let last = range.end;
+            ui.add_space(first as f32 * stride);
+            for &index in &matching[first..last] {
+                let note = &group.notes[index];
+                let meta = if filter.is_searching {
+                    notes::snippet(note, &filter.words)
+                } else {
+                    note.folder_label.clone()
+                };
+                if self.note_row(ui, &note.path, &note.title, &meta, note.modified) {
                     actions.chosen = Some(note.path.clone());
                 }
+            }
+            let consumed = ui.cursor().min.y - start_y;
+            if height > consumed {
+                ui.add_space(height - consumed);
             }
         }
     }
@@ -162,7 +293,13 @@ impl NoteSyncApp {
             .and_then(|at| SystemTime::now().duration_since(at).ok())
             .map(status::time_ago);
         let meta = age.map_or_else(|| folder.to_owned(), |age| format!("{folder} · {age}"));
-        let row = widgets::note_row(ui, &title, &meta, open.is_some());
+        let row = widgets::note_row_highlighted(
+            ui,
+            &title,
+            &meta,
+            open.is_some(),
+            &notes::search_words(&self.query),
+        );
         widgets::note_context_menu(&row, path);
         row.on_hover_text(path.display().to_string()).clicked()
     }
@@ -195,10 +332,13 @@ impl NoteSyncApp {
     }
 
     fn show_list_footer(&self, ui: &mut egui::Ui, filter: &ListFilter, actions: &mut ListActions) {
-        if filter.is_searching && actions.shown == 0 && !self.extra.is_busy() {
+        if filter.is_searching && actions.shown == 0 && !self.extra.is_busy() && self.scan.is_none()
+        {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("沒有符合的筆記").color(widgets::secondary_color(ui)))
+                ui.label(
+                    RichText::new("目前索引中沒有符合的筆記").color(widgets::secondary_color(ui)),
+                )
             });
         }
         if let Some(failure) = &self.extra.failure {
@@ -230,6 +370,19 @@ impl NoteSyncApp {
     }
 }
 
+fn visible_note_range(
+    total: usize,
+    top: f32,
+    clip: egui::Rect,
+    stride: f32,
+) -> std::ops::Range<usize> {
+    let first = (((clip.top() - top) / stride).floor().max(0.0) as usize).min(total);
+    let last = ((((clip.bottom() - top) / stride).ceil().max(0.0) as usize).saturating_add(1))
+        .min(total)
+        .max(first);
+    first..last
+}
+
 /// Folder title with its right-click menu, and a warning when the folder is gone.
 fn show_folder_header(
     ui: &mut egui::Ui,
@@ -249,6 +402,12 @@ fn show_folder_header(
             ui.close_menu();
         }
     });
+    if !group.scan_errors.is_empty() {
+        caption_row(ui, |ui| {
+            ui.colored_label(ui.visuals().warn_fg_color, "部分資料夾無法讀取")
+                .on_hover_text(group.scan_errors.join("\n"))
+        });
+    }
     if !group.exists {
         let error = ui.visuals().error_fg_color;
         caption_row(ui, |ui| ui.colored_label(error, "找不到這個資料夾"));
@@ -304,15 +463,44 @@ pub(super) fn section_label(ui: &mut egui::Ui, text: &str) {
 /// A text-only caption aligned with the list.
 fn caption_row(ui: &mut egui::Ui, add_text: impl FnOnce(&mut egui::Ui) -> egui::Response) {
     let size = egui::vec2(ui.available_width(), CAPTION_ROW_HEIGHT);
-    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.add_space(10.0);
-        add_text(ui);
-    });
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add_space(10.0);
+            add_text(ui);
+        },
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lists_only_render_the_visible_rows() {
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 600.0), egui::pos2(196.0, 1020.0));
+        assert_eq!(visible_note_range(5000, 0.0, clip, 50.0), 12..22);
+        assert_eq!(visible_note_range(3, 0.0, clip, 50.0), 3..3);
+        assert_eq!(visible_note_range(5000, 2000.0, clip, 50.0), 0..1);
+    }
+
+    #[test]
+    fn search_cache_reuses_query_until_the_library_is_invalidated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.md"), "needle").unwrap();
+        let roots = [dir.path().to_path_buf()];
+        let mut cache = SearchCache::default();
+        cache.refresh("needle", &notes::scan(&roots));
+        assert_eq!(cache.matches[dir.path()].len(), 1);
+        std::fs::write(dir.path().join("one.md"), "gone").unwrap();
+        let updated = notes::scan(&roots);
+        cache.refresh("needle", &updated);
+        assert_eq!(cache.matches[dir.path()].len(), 1);
+        cache.clear();
+        cache.refresh("needle", &updated);
+        assert!(cache.matches[dir.path()].is_empty());
+    }
 
     /// The sidebar's narrowest inner width.
     const NARROW: f32 = 196.0;

@@ -26,6 +26,7 @@ pub enum FolderPush {
 /// Result of the latest backup run over every watched folder.
 #[derive(Debug, Clone)]
 pub struct BackupReport {
+    pub versions: std::collections::HashMap<PathBuf, SystemTime>,
     /// A save after this moment may not be in the run's commits.
     pub started_at: SystemTime,
     pub finished_at: SystemTime,
@@ -36,8 +37,10 @@ pub struct BackupReport {
     pub pushes: Vec<(PathBuf, FolderPush)>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SchedulerState {
+    failed_targets: std::collections::HashMap<PathBuf, git_push::PushTarget>,
+    retry_push: Option<(PathBuf, SystemTime)>,
     report: Option<BackupReport>,
     blocker: Option<String>,
     is_running: bool,
@@ -46,6 +49,7 @@ struct SchedulerState {
 
 /// What one run reads from the config.
 struct RunSettings {
+    notes_only: Vec<PathBuf>,
     shared_profile: bool,
     folders: Vec<PathBuf>,
     git: PathBuf,
@@ -131,6 +135,15 @@ impl Scheduler {
         self.run_now.store(true, Ordering::Relaxed);
     }
 
+    /// Only a failed push in this exact report may be retried.
+    pub(crate) fn retry_push(&self, folder: &Path, started_at: SystemTime) {
+        if let Ok(mut state) = self.state.lock() {
+            if !state.is_running && !state.is_pushing && state.retry_push.is_none() {
+                state.retry_push = Some((folder.to_owned(), started_at));
+            }
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.state.lock().map(|s| s.is_running).unwrap_or(false)
     }
@@ -187,12 +200,23 @@ fn run_loop(shared: Shared) {
         if shared.dirty_editor.load(Ordering::Relaxed) {
             continue;
         }
+        let retry = shared
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut st| st.retry_push.take());
+        if let Some((folder, started_at)) = retry {
+            retry_failed_push(&shared, folder, started_at);
+            continue;
+        }
         // swap, not load + store: a request that lands mid-run must survive for the next turn.
         let wanted_now = shared.run_now.swap(false, Ordering::Relaxed);
         if shared.pause.load(Ordering::Relaxed) && !wanted_now {
             continue;
         }
-        let Ok(mut config) = shared.config.lock() else { break };
+        let Ok(mut config) = shared.config.lock() else {
+            break;
+        };
         let interval = if retry_blocked {
             Duration::from_secs(5)
         } else {
@@ -218,6 +242,7 @@ fn run_loop(shared: Shared) {
         let settings = RunSettings {
             shared_profile: shared.owner.is_some(),
             folders: config.folders.clone(),
+            notes_only: config.notes_only.clone(),
             git: config.git_path.clone(),
             skip_if_staged: config.skip_if_staged,
             auto_push: config.auto_push,
@@ -233,6 +258,62 @@ fn run_loop(shared: Shared) {
             (shared.owner.is_none() || NoteOwner::check_legacy().is_ok())
                 && is_push_wanted(&shared.config, folder)
         });
+    }
+}
+
+fn retry_failed_push(shared: &Shared, folder: PathBuf, started_at: SystemTime) {
+    let Ok(config) = shared.config.lock() else {
+        return;
+    };
+    if !config.auto_push || !config.folders.contains(&folder) {
+        return;
+    }
+    let git = config.git_path.clone();
+    drop(config);
+    let expected = {
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        let Some(report) = state.report.as_ref() else {
+            return;
+        };
+        if state.blocker.is_some()
+            || report.started_at != started_at
+            || !report
+                .pushes
+                .iter()
+                .any(|(p, r)| p == &folder && matches!(r, FolderPush::Failed(_)))
+        {
+            return;
+        }
+        state.is_pushing = true;
+        state.failed_targets.get(&folder).cloned()
+    };
+    let result = git_push::guarded_push(&git, &folder, PUSH_TIMEOUT, |target| {
+        let path = &folder;
+        expected.as_ref() == Some(target)
+            && !shared.stop.load(Ordering::Relaxed)
+            && (shared.owner.is_none()
+                || (NoteOwner::check_legacy().is_ok()
+                    && AppConfig::load().is_ok_and(|cfg| {
+                        cfg.git_path == git && cfg.auto_push && cfg.folders.contains(&folder)
+                    })))
+            && matches!(git_ops::outer_repo_root(&git, path), Ok(None))
+            && matches!(git_ops::is_busy_state(&git, path), Ok(None))
+            && git_ops::status_porcelain(&git, path)
+                .is_ok_and(|lines| !git_ops::has_staged_changes(&lines))
+            && is_push_wanted(&shared.config, path)
+    });
+    if let Ok(mut state) = shared.state.lock() {
+        state.is_pushing = false;
+        if let Some(report) = state.report.as_mut() {
+            if let Some((_, push)) = report.pushes.iter_mut().find(|(p, _)| p == &folder) {
+                *push = match result {
+                    Ok(outcome) => FolderPush::Done(outcome),
+                    Err(error) => FolderPush::Failed(format!("{error:#}")),
+                };
+            }
+        }
     }
 }
 
@@ -253,14 +334,25 @@ fn run_backup(
     is_push_wanted: &dyn Fn(&Path) -> bool,
 ) {
     set_running(state, true);
-    let report = checked_backups(&settings.git, &settings.folders, settings.skip_if_staged, || {
-        if settings.shared_profile {
-            NoteOwner::check_legacy()?;
-        }
-        Ok(())
-    });
-    let to_push = if settings.auto_push { pushable_folders(&report) } else { Vec::new() };
+    let report = scoped_backups(
+        &settings.git,
+        &settings.folders,
+        settings.skip_if_staged,
+        &settings.notes_only,
+        || {
+            if settings.shared_profile {
+                NoteOwner::check_legacy()?;
+            }
+            Ok(())
+        },
+    );
+    let to_push = if settings.auto_push {
+        pushable_folders(&report)
+    } else {
+        Vec::new()
+    };
     if let Ok(mut st) = state.lock() {
+        st.failed_targets.clear();
         st.report = Some(report);
         st.is_running = false;
         st.is_pushing = !to_push.is_empty();
@@ -268,8 +360,16 @@ fn run_backup(
     if to_push.is_empty() {
         return;
     }
-    let pushes = push_folders(&settings.git, &to_push, PUSH_TIMEOUT, is_push_wanted);
+    let mut failed_targets = std::collections::HashMap::new();
+    let pushes = push_and_track(
+        &settings.git,
+        &to_push,
+        PUSH_TIMEOUT,
+        is_push_wanted,
+        &mut failed_targets,
+    );
     if let Ok(mut st) = state.lock() {
+        st.failed_targets = failed_targets;
         if let Some(report) = st.report.as_mut() {
             report.pushes = pushes;
         }
@@ -292,6 +392,16 @@ fn checked_backups(
     git: &Path,
     folders: &[PathBuf],
     skip_if_staged: bool,
+    can_commit: impl FnMut() -> anyhow::Result<()>,
+) -> BackupReport {
+    scoped_backups(git, folders, skip_if_staged, &[], can_commit)
+}
+
+fn scoped_backups(
+    git: &Path,
+    folders: &[PathBuf],
+    skip_if_staged: bool,
+    notes_only: &[PathBuf],
     mut can_commit: impl FnMut() -> anyhow::Result<()>,
 ) -> BackupReport {
     let started_at = SystemTime::now();
@@ -299,22 +409,26 @@ fn checked_backups(
         .iter()
         .map(|folder| {
             let result = match can_commit() {
-                Ok(()) => back_up_folder(git, folder, skip_if_staged),
+                Ok(()) => back_up_folder(git, folder, skip_if_staged, notes_only.contains(folder)),
                 Err(error) => FolderBackup::Failed(format!("{error:#}")),
             };
             (folder.clone(), result)
         })
         .collect();
-    let last_commit_at = results
+    let versions: std::collections::HashMap<_, _> = results
         .iter()
         // A folder inside another repo would report that repo's commits.
         .filter(|(_, result)| {
             matches!(result, FolderBackup::Done(outcome)
                 if !matches!(outcome, CommitOutcome::SkippedNotRepoRoot(_)))
         })
-        .filter_map(|(folder, _)| git_ops::last_commit_time(git, folder))
-        .max();
+        .filter_map(|(folder, _)| {
+            git_ops::last_commit_time(git, folder).map(|at| (folder.clone(), at))
+        })
+        .collect();
+    let last_commit_at = versions.values().copied().max();
     BackupReport {
+        versions,
         started_at,
         finished_at: SystemTime::now(),
         folders: results,
@@ -332,7 +446,9 @@ pub fn pushable_folders(report: &BackupReport) -> Vec<PathBuf> {
         .filter(|(_, result)| {
             matches!(
                 result,
-                FolderBackup::Done(CommitOutcome::Committed { .. } | CommitOutcome::SkippedNoChanges)
+                FolderBackup::Done(
+                    CommitOutcome::Committed { .. } | CommitOutcome::SkippedNoChanges
+                )
             )
         })
         .map(|(folder, _)| folder.clone())
@@ -345,24 +461,54 @@ pub fn push_folders(
     timeout: Duration,
     is_push_wanted: &dyn Fn(&Path) -> bool,
 ) -> Vec<(PathBuf, FolderPush)> {
+    push_and_track(
+        git,
+        folders,
+        timeout,
+        is_push_wanted,
+        &mut Default::default(),
+    )
+}
+
+fn push_and_track(
+    git: &Path,
+    folders: &[PathBuf],
+    timeout: Duration,
+    is_push_wanted: &dyn Fn(&Path) -> bool,
+    failed_targets: &mut std::collections::HashMap<PathBuf, git_push::PushTarget>,
+) -> Vec<(PathBuf, FolderPush)> {
     folders
         .iter()
         .filter(|folder| is_push_wanted(folder))
         .map(|folder| {
-            let pushed = match git_push::auto_push(git, folder, timeout) {
+            let mut attempted = None;
+            let pushed = match git_push::guarded_push(git, folder, timeout, |target| {
+                attempted = Some(target.clone());
+                true
+            }) {
                 Ok(outcome) => FolderPush::Done(outcome),
-                Err(err) => FolderPush::Failed(format!("{err:#}")),
+                Err(err) => {
+                    if let Some(target) = attempted {
+                        failed_targets.insert(folder.clone(), target);
+                    }
+                    FolderPush::Failed(format!("{err:#}"))
+                }
             };
             (folder.clone(), pushed)
         })
         .collect()
 }
 
-fn back_up_folder(git: &Path, folder: &Path, skip_if_staged: bool) -> FolderBackup {
+fn back_up_folder(
+    git: &Path,
+    folder: &Path,
+    skip_if_staged: bool,
+    notes_only: bool,
+) -> FolderBackup {
     if !folder.exists() {
         return FolderBackup::Missing;
     }
-    match git_ops::auto_commit(git, folder, skip_if_staged) {
+    match git_ops::auto_commit_scoped(git, folder, skip_if_staged, notes_only) {
         Ok(outcome) => FolderBackup::Done(outcome),
         Err(err) => FolderBackup::Failed(format!("{err:#}")),
     }
@@ -378,7 +524,11 @@ mod tests {
 
     fn git(repo: &Path, args: &[&str]) {
         let out = git_ops::run_git(Path::new("git"), repo, args).unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn new_repo(dir: &Path) {
@@ -411,16 +561,25 @@ mod tests {
         let report = back_up_folders(Path::new("git"), std::slice::from_ref(&notes), true);
         assert!(report.last_commit_at.is_some());
         assert!(report.started_at <= report.finished_at);
-        assert_eq!(status_text(&report), (Tone::Good, "✓ 已備份 · 剛剛".to_string()));
+        assert_eq!(
+            status_text(&report),
+            (Tone::Good, "✓ 已備份 · 剛剛".to_string())
+        );
 
         let inner = notes.join("inner");
         fs::create_dir(&inner).unwrap();
         fs::write(inner.join("b.md"), "# b\n").unwrap();
         let report = back_up_folders(Path::new("git"), &[inner], true);
-        assert_eq!(report.last_commit_at, None, "skipped folders add no version time");
+        assert_eq!(
+            report.last_commit_at, None,
+            "skipped folders add no version time"
+        );
         assert_eq!(
             status_text(&report),
-            (Tone::Problem, "⚠ 「inner」在另一個 Git 專案裡，先不備份".to_string())
+            (
+                Tone::Problem,
+                "⚠ 「inner」在另一個 Git 專案裡，先不備份".to_string()
+            )
         );
     }
 
@@ -446,8 +605,8 @@ mod tests {
         assert!(matches!(
             &report.folders[1].1, FolderBackup::Failed(message) if message == "舊版正在執行"
         ));
-        let status = git_ops::run_git(Path::new("git"), &folders[1], &["status", "--porcelain"])
-            .unwrap();
+        let status =
+            git_ops::run_git(Path::new("git"), &folders[1], &["status", "--porcelain"]).unwrap();
         assert!(status.status.success());
         assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "?? note.md");
     }
@@ -462,7 +621,10 @@ mod tests {
         git(&notes, &["init", "-b", "main"]);
         git(&notes, &["config", "user.email", "test@example.com"]);
         git(&notes, &["config", "user.name", "Test"]);
-        git(&notes, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(
+            &notes,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
         fs::write(notes.join("first.md"), "1\n").unwrap();
         git(&notes, &["add", "-A"]);
         git(&notes, &["commit", "-m", "first"]);
@@ -478,6 +640,7 @@ mod tests {
     fn settings(folders: Vec<PathBuf>, auto_push: bool) -> RunSettings {
         RunSettings {
             shared_profile: false,
+            notes_only: Vec::new(),
             folders,
             git: PathBuf::from("git"),
             skip_if_staged: true,
@@ -501,9 +664,16 @@ mod tests {
         fs::write(notes.join("a.md"), "# a\n").unwrap();
 
         let report = report_after_run(&settings(vec![notes.clone()], false));
-        assert!(matches!(report.folders[0].1, FolderBackup::Done(CommitOutcome::Committed { .. })));
+        assert!(matches!(
+            report.folders[0].1,
+            FolderBackup::Done(CommitOutcome::Committed { .. })
+        ));
         assert!(report.pushes.is_empty());
-        assert_eq!(head(&remote, "main"), remote_head, "the remote did not move");
+        assert_eq!(
+            head(&remote, "main"),
+            remote_head,
+            "the remote did not move"
+        );
         assert_ne!(head(&notes, "HEAD"), remote_head, "the commit stays local");
     }
 
@@ -516,10 +686,63 @@ mod tests {
         let report = report_after_run(&settings(vec![notes.clone()], true));
         assert_eq!(
             report.pushes,
-            vec![(notes.clone(), FolderPush::Done(PushOutcome::Pushed { commits: 1 }))]
+            vec![(
+                notes.clone(),
+                FolderPush::Done(PushOutcome::Pushed { commits: 1 })
+            )]
         );
         assert_eq!(head(&remote, "main"), head(&notes, "HEAD"));
-        assert_eq!(status_text(&report), (Tone::Good, "✓ 已備份並推送 · 剛剛".to_string()));
+        assert_eq!(
+            status_text(&report),
+            (Tone::Good, "✓ 已備份並推送 · 剛剛".to_string())
+        );
+    }
+
+    #[test]
+    fn retry_only_pushes_the_failed_version_without_committing_new_files() {
+        let dir = tempdir().unwrap();
+        let (remote, notes) = repo_with_remote(dir.path());
+        let gone = dir.path().join("gone.git");
+        fs::rename(&remote, &gone).unwrap();
+        fs::write(notes.join("updated.md"), "value").unwrap();
+        fs::write(notes.join("private.txt"), "stay local").unwrap();
+        let config = Arc::new(Mutex::new(AppConfig {
+            folders: vec![notes.clone()],
+            notes_only: vec![notes.clone()],
+            auto_push: true,
+            ..Default::default()
+        }));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let scheduler = Scheduler::start(config.clone(), dirty.clone());
+        scheduler.set_paused(true);
+        scheduler.request_now();
+        dirty.store(false, Ordering::Relaxed);
+        let wait = |success: bool| {
+            let start = Instant::now();
+            loop {
+                if let Some(report) = scheduler.last_report() {
+                    if report
+                        .pushes
+                        .first()
+                        .is_some_and(|(_, push)| matches!(push, FolderPush::Done(_)) == success)
+                    {
+                        return report.started_at;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(8));
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let run = wait(false);
+        let tip = head(&notes, "HEAD");
+        fs::rename(&gone, &remote).unwrap();
+        fs::write(notes.join("later.md"), "pending").unwrap();
+        scheduler.retry_push(&notes, run);
+        assert_eq!(wait(true), run);
+        assert_eq!(head(&remote, "main"), tip);
+        let status = git_ops::status_porcelain(Path::new("git"), &notes).unwrap();
+        assert_eq!(status, ["?? later.md", "?? private.txt"]);
+        scheduler.stop();
     }
 
     #[test]
@@ -530,8 +753,15 @@ mod tests {
         fs::write(notes.join("a.md"), "# a\n").unwrap();
 
         let report = report_after_run(&settings(vec![notes.clone()], true));
-        assert!(matches!(report.folders[0].1, FolderBackup::Done(CommitOutcome::Committed { .. })));
-        assert!(matches!(report.pushes[0].1, FolderPush::Failed(_)), "{:?}", report.pushes);
+        assert!(matches!(
+            report.folders[0].1,
+            FolderBackup::Done(CommitOutcome::Committed { .. })
+        ));
+        assert!(
+            matches!(report.pushes[0].1, FolderPush::Failed(_)),
+            "{:?}",
+            report.pushes
+        );
         assert_eq!(status_text(&report).0, Tone::Problem);
     }
 
@@ -546,7 +776,9 @@ mod tests {
         run_backup(&state, &settings(vec![notes.clone()], true), &|_| {
             let st = state.lock().unwrap();
             let committed = st.report.as_ref().is_some_and(|r| r.pushes.is_empty());
-            seen.lock().unwrap().push((st.is_running, st.is_pushing, committed));
+            seen.lock()
+                .unwrap()
+                .push((st.is_running, st.is_pushing, committed));
             true
         });
         assert_eq!(*seen.lock().unwrap(), vec![(false, true, true)]);
@@ -564,7 +796,11 @@ mod tests {
         let st = state.lock().unwrap();
         assert!(!st.is_pushing);
         assert!(st.report.as_ref().unwrap().pushes.is_empty());
-        assert_eq!(head(&remote, "main"), remote_head, "the remote did not move");
+        assert_eq!(
+            head(&remote, "main"),
+            remote_head,
+            "the remote did not move"
+        );
     }
 
     #[test]
@@ -582,18 +818,37 @@ mod tests {
     #[test]
     fn only_cleanly_backed_up_folders_are_pushable() {
         let now = SystemTime::now();
-        let committed = CommitOutcome::Committed { files: 1, message: "update 1 files".into() };
+        let committed = CommitOutcome::Committed {
+            files: 1,
+            message: "update 1 files".into(),
+        };
         let report = BackupReport {
+            versions: Default::default(),
             started_at: now,
             finished_at: now,
             folders: vec![
                 (PathBuf::from("/committed"), FolderBackup::Done(committed)),
-                (PathBuf::from("/clean"), FolderBackup::Done(CommitOutcome::SkippedNoChanges)),
-                (PathBuf::from("/staged"), FolderBackup::Done(CommitOutcome::SkippedStagedPresent)),
-                (PathBuf::from("/merging"), FolderBackup::Done(CommitOutcome::SkippedBusyState("MERGE_HEAD".into()))),
-                (PathBuf::from("/inner"), FolderBackup::Done(CommitOutcome::SkippedNotRepoRoot(PathBuf::from("/")))),
+                (
+                    PathBuf::from("/clean"),
+                    FolderBackup::Done(CommitOutcome::SkippedNoChanges),
+                ),
+                (
+                    PathBuf::from("/staged"),
+                    FolderBackup::Done(CommitOutcome::SkippedStagedPresent),
+                ),
+                (
+                    PathBuf::from("/merging"),
+                    FolderBackup::Done(CommitOutcome::SkippedBusyState("MERGE_HEAD".into())),
+                ),
+                (
+                    PathBuf::from("/inner"),
+                    FolderBackup::Done(CommitOutcome::SkippedNotRepoRoot(PathBuf::from("/"))),
+                ),
                 (PathBuf::from("/gone"), FolderBackup::Missing),
-                (PathBuf::from("/broken"), FolderBackup::Failed("git commit failed".into())),
+                (
+                    PathBuf::from("/broken"),
+                    FolderBackup::Failed("git commit failed".into()),
+                ),
             ],
             last_commit_at: None,
             pushes: Vec::new(),
@@ -616,7 +871,10 @@ mod tests {
 
         let folders = vec![notes, inner, PathBuf::from("/no/such/folder")];
         let report = report_after_run(&settings(folders, true));
-        assert_eq!(report.folders[0].1, FolderBackup::Done(CommitOutcome::SkippedStagedPresent));
+        assert_eq!(
+            report.folders[0].1,
+            FolderBackup::Done(CommitOutcome::SkippedStagedPresent)
+        );
         assert!(report.pushes.is_empty(), "{:?}", report.pushes);
         assert_eq!(head(&remote, "main"), remote_head);
     }

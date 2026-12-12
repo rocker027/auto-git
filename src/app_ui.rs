@@ -3,17 +3,17 @@
 use crate::ai_assist::AiAssist;
 use crate::config::AppConfig;
 use crate::editor::OpenNote;
+use crate::editor_view::{
+    forget_undo, resolve_note_link, show_editor_header, show_preview, show_text_editor,
+    toggled_mode, ViewMode,
+};
 use crate::extra_search::{ExtraSearch, QmdSettings};
+use crate::history_view::HistoryPanel;
 use crate::notes::{self, FolderNotes};
+use crate::platform::choose_folder;
 use crate::scheduler::Scheduler;
 use crate::tab_bar::{tab_after_keys, Tab, TabKeys};
 use crate::theme::{self, CARD_RADIUS};
-use crate::editor_view::{
-    forget_undo, resolve_note_link, show_conflict_banner, show_editor_header, show_preview,
-    show_text_editor, toggled_mode, ViewMode,
-};
-use crate::history_view::HistoryPanel;
-use crate::platform::choose_folder;
 use crate::widgets;
 use crate::window_life::{self, CloseAction};
 use eframe::egui::{self, Id};
@@ -26,7 +26,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod ai_panel;
 mod backup_tab;
+mod document;
 mod embedded;
+mod folder_plan;
 #[cfg(test)]
 mod hub_tests;
 mod sidebar;
@@ -34,7 +36,12 @@ mod sidebar;
 const RESCAN_EVERY: Duration = Duration::from_secs(10);
 const SEARCH_ID: &str = "note-search";
 /// Insets for the sidebar controls and list.
-const SIDEBAR_MARGIN: egui::Margin = egui::Margin { left: 12, right: 12, top: 10, bottom: 10 };
+const SIDEBAR_MARGIN: egui::Margin = egui::Margin {
+    left: 12,
+    right: 12,
+    top: 10,
+    bottom: 10,
+};
 const DIALOG_TITLE_SIZE: f32 = 20.0;
 
 /// Something waiting on the "save first?" question.
@@ -61,9 +68,14 @@ pub struct NoteSyncApp {
     rescan_queued: bool,
     last_scan: Instant,
     query: String,
+    search_cache: sidebar::SearchCache,
+    full_index: bool,
+    document: document::DocumentTools,
+    folder_plan: Option<folder_plan::FolderPlan>,
     extra: ExtraSearch,
     editor: Option<OpenNote>,
     open_error: String,
+    recovery_notice: Option<String>,
     folder_error: String,
     pending: Option<Pending>,
     may_close: bool,
@@ -126,9 +138,14 @@ impl NoteSyncApp {
             rescan_queued: false,
             last_scan: Instant::now(),
             query: String::new(),
+            search_cache: Default::default(),
+            full_index: false,
+            document: Default::default(),
+            folder_plan: None,
             extra: ExtraSearch::default(),
             editor: None,
             open_error: String::new(),
+            recovery_notice: None,
             folder_error: String::new(),
             pending: None,
             may_close: false,
@@ -169,8 +186,13 @@ impl NoteSyncApp {
         let folders = self.folders();
         let previous = self.library.clone();
         let (sender, receiver) = mpsc::channel();
+        let limit = if self.full_index {
+            usize::MAX
+        } else {
+            256 * 1024
+        };
         std::thread::spawn(move || {
-            let _ = sender.send(notes::scan_reusing(&folders, &previous));
+            let _ = sender.send(notes::scan_reusing_with_limit(&folders, &previous, limit));
         });
         self.scan = Some(receiver);
         self.last_scan = Instant::now();
@@ -181,6 +203,7 @@ impl NoteSyncApp {
             match receiver.try_recv() {
                 Ok(library) => {
                     self.library = library;
+                    self.search_cache.clear();
                     self.scan = None;
                     self.last_scan = Instant::now();
                 }
@@ -209,9 +232,7 @@ impl NoteSyncApp {
             self.folder_error = "這不是資料夾".into();
             return;
         }
-        if self.update_folders(|cfg| cfg.add_folder(path)) && !self.scheduler.is_paused() {
-            self.scheduler.request_now();
-        }
+        self.preview_folder(path);
     }
 
     fn remove_folder(&mut self, path: &Path) {
@@ -223,18 +244,32 @@ impl NoteSyncApp {
     fn update_folders(&mut self, change: impl FnOnce(&mut AppConfig)) -> bool {
         let saved = self.update_config(change);
         if saved {
+            self.document.invalidate();
             self.rescan();
         }
         saved
     }
 
     fn update_config(&mut self, change: impl FnOnce(&mut AppConfig)) -> bool {
+        self.try_update_config(|cfg| {
+            change(cfg);
+            Ok(())
+        })
+    }
+
+    fn try_update_config(
+        &mut self,
+        change: impl FnOnce(&mut AppConfig) -> anyhow::Result<()>,
+    ) -> bool {
         let mut config = self.config.lock().unwrap();
-        let saved = self.scheduler.config_for_update(&config).and_then(|mut updated| {
-            change(&mut updated);
-            updated.save()?;
-            Ok(updated)
-        });
+        let saved = self
+            .scheduler
+            .config_for_update(&config)
+            .and_then(|mut updated| {
+                change(&mut updated)?;
+                updated.save()?;
+                Ok(updated)
+            });
         match saved {
             Ok(updated) => {
                 *config = updated;
@@ -292,6 +327,8 @@ impl NoteSyncApp {
     }
 
     fn after_save(&mut self) {
+        self.collect_recovery_notice();
+        self.document.invalidate();
         self.last_saved_at = Some(SystemTime::now());
         self.rescan();
     }
@@ -299,6 +336,8 @@ impl NoteSyncApp {
     fn open(&mut self, path: &Path, mode: ViewMode) {
         match OpenNote::load(path) {
             Ok(note) => {
+                self.document.reset_note();
+                self.history.forget();
                 self.mode = mode;
                 self.editor = Some(note);
                 self.deferred_ime.clear();
@@ -323,7 +362,7 @@ impl NoteSyncApp {
         };
         let go_on = match choice {
             Choice::Cancel => false,
-            // "再試一次" is the user's own request, so it keeps the attended save().
+            // A retry observes the same conflict checks as an automatic save.
             Choice::Save => !self.editor_dirty() || self.save(),
             Choice::Discard => {
                 self.discard_unsaved_note();
@@ -354,7 +393,8 @@ impl NoteSyncApp {
         let Some(menus) = &self.menus else { return };
         let is_quitting = menus.quitting.swap(false, Ordering::SeqCst);
         let may_close = self.may_close;
-        let action = window_life::on_close_request(is_quitting, may_close, || self.save_before_leaving());
+        let action =
+            window_life::on_close_request(is_quitting, may_close, || self.save_before_leaving());
         if action != CloseAction::Allow {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -382,7 +422,18 @@ impl NoteSyncApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.document.modal_open()
+            || self.folder_plan.is_some()
+            || self.pending.is_some()
+            || self.ai.consent.is_some()
+        {
+            return;
+        }
         let command = egui::Modifiers::COMMAND;
+        if ctx.input_mut(|input| input.consume_key(command, egui::Key::N)) {
+            self.request_tab(Tab::Notes);
+            self.begin_new_note();
+        }
         let (save, toggle_preview, tab_keys) = ctx.input_mut(|input| {
             (
                 input.consume_key(command, egui::Key::S),
@@ -399,7 +450,10 @@ impl NoteSyncApp {
         if requested_tab != self.tab {
             self.request_tab(requested_tab);
         }
-        if toggle_preview && self.tab == Tab::Notes && self.editor.is_some() {
+        if toggle_preview
+            && self.tab == Tab::Notes
+            && self.editor.as_ref().is_some_and(|e| !e.is_composing)
+        {
             self.mode = toggled_mode(self.mode);
         }
         let can_save = self
@@ -417,22 +471,26 @@ impl NoteSyncApp {
     // ---- editor panel -------------------------------------------------------
 
     fn show_editor(&mut self, ui: &mut egui::Ui) {
+        self.collect_recovery_notice();
+        if let Some(notice) = &self.recovery_notice {
+            ui.colored_label(ui.visuals().warn_fg_color, notice);
+            if ui.small_button("已記下復原路徑").clicked() {
+                self.recovery_notice = None;
+            }
+        }
         if !self.open_error.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &self.open_error);
         }
+        self.document_actions(ui);
         let clear_undo = std::mem::take(&mut self.clear_undo);
         let Some(editor) = self.editor.as_mut() else {
             show_empty_note_sheet(ui);
             return;
         };
-        let mut reload = false;
         let composing = editor.is_composing;
         show_editor_header(ui, editor, &mut self.mode);
-        if composing {
+        if composing && self.mode != ViewMode::Split {
             self.mode = ViewMode::Edit;
-        }
-        if editor.has_conflict {
-            reload = show_conflict_banner(ui);
         }
         let editor_id = Id::new(("note-editor", &editor.path));
         if clear_undo {
@@ -447,15 +505,45 @@ impl NoteSyncApp {
             ViewMode::Preview => {
                 editor.is_composing = false;
                 let links = show_preview(ui, &editor.text, &mut self.markdown_cache);
-                linked = links.iter().find_map(|url| resolve_note_link(&editor.path, url));
+                linked = links
+                    .iter()
+                    .find_map(|url| resolve_note_link(&editor.path, url));
             }
             ViewMode::History => {
                 editor.is_composing = false;
                 let git = self.config.lock().unwrap().git_path.clone();
                 let can_write = !self.scheduler.is_running();
-                restored = self.history.show(ui, &editor.path, &git, can_write);
+                restored =
+                    self.history
+                        .show_with_current(ui, &editor.path, &git, can_write, &editor.text);
             }
-            ViewMode::Edit => {
+            ViewMode::Split if ui.available_width() >= 560.0 => {
+                ui.columns(2, |columns| {
+                    if composing {
+                        embedded::show_composing_editor(
+                            &mut columns[0],
+                            editor,
+                            editor_id,
+                            &mut self.deferred_ime,
+                        );
+                    } else {
+                        show_text_editor(&mut columns[0], editor, editor_id);
+                    }
+                    let links =
+                        show_preview(&mut columns[1], &editor.text, &mut self.markdown_cache);
+                    linked = links
+                        .iter()
+                        .find_map(|url| resolve_note_link(&editor.path, url));
+                });
+                if !self.was_editing {
+                    ui.ctx()
+                        .memory_mut(|memory| memory.request_focus(editor_id));
+                }
+            }
+            ViewMode::Edit | ViewMode::Split => {
+                if self.mode == ViewMode::Split {
+                    ui.small("加寬視窗即可並排預覽，目前顯示編輯器。");
+                }
                 if composing {
                     embedded::show_composing_editor(ui, editor, editor_id, &mut self.deferred_ime);
                 } else {
@@ -463,15 +551,12 @@ impl NoteSyncApp {
                 }
                 // After the TextEdit: a click on 「編輯」 this frame would otherwise drop the focus again.
                 if !self.was_editing {
-                    ui.ctx().memory_mut(|memory| memory.request_focus(editor_id));
+                    ui.ctx()
+                        .memory_mut(|memory| memory.request_focus(editor_id));
                 }
             }
         }
-        self.was_editing = self.mode == ViewMode::Edit;
-        if reload {
-            editor.reload();
-            self.clear_undo = true;
-        }
+        self.was_editing = matches!(self.mode, ViewMode::Edit | ViewMode::Split);
         if let Some(path) = restored {
             // The copy of an old version is a new unsaved-to-git file; open it to edit.
             self.after_save();
@@ -486,7 +571,11 @@ impl NoteSyncApp {
         if self.scheduler.is_running() {
             return;
         }
-        if self.editor.as_mut().is_some_and(|e| e.autosave(Instant::now())) {
+        if self
+            .editor
+            .as_mut()
+            .is_some_and(|e| e.autosave(Instant::now()))
+        {
             self.after_save();
         }
     }
@@ -574,7 +663,10 @@ impl NoteSyncApp {
         let reason = if editor.has_conflict {
             "這則筆記在別的地方被改過了。".to_string()
         } else if editor.is_unreadable {
-            format!("{}\n要存回原位置，請按取消後按 ⌘S。", editor.error)
+            format!(
+                "{}\n取消後可保留副本。原檔已移除時，也可選擇重新建立。",
+                editor.error
+            )
         } else {
             editor.error.clone()
         };
@@ -583,27 +675,31 @@ impl NoteSyncApp {
         let frame = egui::Frame::popup(&ctx.style())
             .inner_margin(20.0)
             .corner_radius(CARD_RADIUS);
-        let modal = egui::Modal::new(Id::new("unsaved")).frame(frame).show(ctx, |ui| {
-            ui.set_width(360.0);
-            let heading = egui::RichText::new(format!("「{title}」存不進去")).size(DIALOG_TITLE_SIZE).strong();
-            ui.add(egui::Label::new(heading).wrap());
-            if !reason.is_empty() {
-                ui.label(&reason);
-            }
-            ui.add_space(16.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let retry = widgets::primary_button("再試一次", 15.0);
-                if can_retry && widgets::add_primary_button(ui, true, retry).clicked() {
-                    choice = Some(Choice::Save);
+        let modal = egui::Modal::new(Id::new("unsaved"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                let heading = egui::RichText::new(format!("「{title}」存不進去"))
+                    .size(DIALOG_TITLE_SIZE)
+                    .strong();
+                ui.add(egui::Label::new(heading).wrap());
+                if !reason.is_empty() {
+                    ui.label(&reason);
                 }
-                if ui.button("放棄修改").clicked() {
-                    choice = Some(Choice::Discard);
-                }
-                if ui.button("取消").clicked() {
-                    choice = Some(Choice::Cancel);
-                }
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let retry = widgets::primary_button("再試一次", 15.0);
+                    if can_retry && widgets::add_primary_button(ui, true, retry).clicked() {
+                        choice = Some(Choice::Save);
+                    }
+                    if ui.button("放棄修改").clicked() {
+                        choice = Some(Choice::Discard);
+                    }
+                    if ui.button("取消").clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                });
             });
-        });
         if modal.should_close() && choice.is_none() {
             choice = Some(Choice::Cancel);
         }
@@ -614,9 +710,21 @@ impl NoteSyncApp {
 
     fn refresh_editor(&mut self) {
         if self.editor.as_mut().is_some_and(OpenNote::poll_disk) {
+            self.document.invalidate();
             self.clear_undo = true;
         }
-        self.dirty_editor.store(self.has_unsaved_note(), Ordering::Relaxed);
+        self.dirty_editor
+            .store(self.has_unsaved_note(), Ordering::Relaxed);
+    }
+
+    fn collect_recovery_notice(&mut self) {
+        if let Some(notice) = self
+            .editor
+            .as_mut()
+            .and_then(|note| note.recovery_notice.take())
+        {
+            self.recovery_notice = Some(notice);
+        }
     }
 
     fn tick_extra_search(&mut self) {
@@ -642,19 +750,41 @@ impl NoteSyncApp {
             // Reserve room for the document; its controls wrap independently of the title.
             .width_range(220.0..=(ctx.screen_rect().width() - 360.0).clamp(220.0, 480.0))
             .show_separator_line(true)
-            .frame(egui::Frame::new().fill(colors.background).inner_margin(SIDEBAR_MARGIN))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.background)
+                    .inner_margin(SIDEBAR_MARGIN),
+            )
             .show(ctx, |ui| self.show_sidebar(ui, line));
-        let doc_margin = egui::Margin { left: 24, right: 24, top: 18, bottom: 16 };
+        let doc_margin = egui::Margin {
+            left: 24,
+            right: 24,
+            top: 18,
+            bottom: 16,
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(colors.surface).inner_margin(doc_margin))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.surface)
+                    .inner_margin(doc_margin),
+            )
             .show(ctx, |ui| self.show_editor(ui));
     }
 
     fn show_standalone_bar(&mut self, ctx: &egui::Context, line: &crate::status::StatusLine) {
         let colors = theme::palette(ctx.style().visuals.dark_mode);
-        let bar_margin = egui::Margin { left: 14, right: 14, top: 6, bottom: 6 };
+        let bar_margin = egui::Margin {
+            left: 14,
+            right: 14,
+            top: 6,
+            bottom: 6,
+        };
         egui::TopBottomPanel::top("note-sync-tabs")
-            .frame(egui::Frame::new().fill(colors.background).inner_margin(bar_margin))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.background)
+                    .inner_margin(bar_margin),
+            )
             .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -677,15 +807,24 @@ impl NoteSyncApp {
 
         let colors = theme::palette(ctx.style().visuals.dark_mode);
         let line = self.status_line();
-        let needs_editor = self.menus.is_none() && self.has_unsaved_note();
+        let needs_editor = self.has_unsaved_note();
         let has_folders = !self.folders().is_empty();
         if show_own_bar {
             self.show_standalone_bar(ctx, &line);
         }
         if self.tab == Tab::Backup {
-            let margin = egui::Margin { left: 20, right: 20, top: 14, bottom: 14 };
+            let margin = egui::Margin {
+                left: 20,
+                right: 20,
+                top: 14,
+                bottom: 14,
+            };
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(colors.background).inner_margin(margin))
+                .frame(
+                    egui::Frame::new()
+                        .fill(colors.background)
+                        .inner_margin(margin),
+                )
                 .show(ctx, |ui| self.show_backup_workspace(ui, &line));
         } else if !has_folders && !needs_editor {
             egui::CentralPanel::default()
@@ -699,15 +838,24 @@ impl NoteSyncApp {
             ctx.request_repaint();
         }
         self.show_unsaved_dialog(ctx);
+        if self.pending.is_none() {
+            self.show_document_dialog(ctx);
+            self.show_folder_plan(ctx);
+        }
         self.autosave();
-        self.dirty_editor.store(self.has_unsaved_note(), Ordering::Relaxed);
+        self.dirty_editor
+            .store(self.has_unsaved_note(), Ordering::Relaxed);
 
         let waiting = self.scan.is_some()
+            || self.folder_plan.is_some()
             || self.extra.is_busy()
             || self.scheduler.is_running()
             || self.scheduler.is_pushing()
             || self.ai.is_busy()
-            || self.editor.as_ref().is_some_and(|e| e.is_dirty() && !e.has_conflict);
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.is_dirty() && !e.has_conflict);
         let next = if waiting { 200 } else { 1000 };
         ctx.request_repaint_after(Duration::from_millis(next));
     }
@@ -716,7 +864,9 @@ impl NoteSyncApp {
 impl eframe::App for NoteSyncApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(menus) = &mut self.menus {
-            menus.backup_status.refresh(self.scheduler.last_report().as_ref());
+            menus
+                .backup_status
+                .refresh(self.scheduler.last_report().as_ref());
         }
         self.guard_close(ctx);
         self.show_workspace(ctx, true);
@@ -741,18 +891,16 @@ fn show_welcome_heading(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
         let stroke = egui::Stroke::new(1.5_f32, colors.accent_text);
-        ui.painter().rect_stroke(
-            icon_rect.shrink(1.5),
-            3.0,
-            stroke,
-            egui::StrokeKind::Inside,
-        );
+        ui.painter()
+            .rect_stroke(icon_rect.shrink(1.5), 3.0, stroke, egui::StrokeKind::Inside);
         let left = icon_rect.left() + 5.0;
         let right = icon_rect.right() - 5.0;
         for offset in [-2.5_f32, 1.5] {
             let line_y = icon_rect.center().y + offset;
-            ui.painter()
-                .line_segment([egui::pos2(left, line_y), egui::pos2(right, line_y)], stroke);
+            ui.painter().line_segment(
+                [egui::pos2(left, line_y), egui::pos2(right, line_y)],
+                stroke,
+            );
         }
         ui.heading("加入筆記資料夾");
     });
@@ -796,5 +944,4 @@ mod tests {
         assert!(!is_folder_open(&HashSet::new(), &notes, false));
         assert!(is_folder_open(&HashSet::new(), &notes, true));
     }
-
 }

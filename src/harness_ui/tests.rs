@@ -265,3 +265,37 @@ fn preview_rejects_replaced_checkout_before_and_during_planning() {
         checked_preview(source, |_| panic!("never preview a replacement checkout"));
     assert!(again.is_err());
 }
+
+#[test]
+fn cleanup_refresh_preserves_success_and_reports_refresh_failure() {
+    let (_tmp, mut app) = fixture();
+    app.finish(Outcome::Pruned {
+        bytes: 3_000_000,
+        refreshed: Err(anyhow::anyhow!("fixture refresh failure")),
+    });
+    assert!(app.retention.is_none());
+    let notice = app.notice.as_ref().unwrap();
+    assert!(notice.text.contains("已清理 3.0 MB"));
+    assert!(notice.text.contains("重新查詢"));
+    let plan = serde_json::from_value(serde_json::json!({
+        "keep":3,"retained":[],"candidates":[],"eligible_bytes":0,
+        "unknown_references":[],"plan_hash":"a".repeat(64)
+    }))
+    .unwrap();
+    app.finish(Outcome::Pruned {
+        bytes: 1_000_000,
+        refreshed: Ok(plan),
+    });
+    assert_eq!(app.retention.as_ref().unwrap().keep, 3);
+    assert!(app.notice.as_ref().unwrap().text.contains("已清理 1.0 MB"));
+}
+
+#[test]
+fn version_management_remains_a_settings_destination() {
+    assert!(Page::Versions.is_settings());
+    let (_tmp, mut app) = fixture();
+    app.page = Page::Versions;
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| app.show(ctx));
+    assert_eq!(app.settings_page, Page::Versions);
+}

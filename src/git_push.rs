@@ -22,13 +22,16 @@ const STDERR_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushOutcome {
-    Pushed { commits: usize },
+    Pushed {
+        commits: usize,
+    },
     UpToDate,
     /// Nothing to push to: no remote, a detached HEAD, or a branch that only
     /// tracks another local branch.
     NoUpstream,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Upstream {
     /// Full ref of the local branch, like `refs/heads/main`.
     branch: String,
@@ -37,17 +40,58 @@ struct Upstream {
     remote_ref: String,
 }
 
+/// Kept in memory only. Remote URLs can contain credentials; never log this value.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PushTarget {
+    upstream: Upstream,
+    tip: String,
+    destinations: Vec<u8>,
+}
+
 /// Pushes only when the current branch is ahead of its upstream, so a push
 /// that failed (offline, rejected) is tried again on the next backup.
 pub fn auto_push(git: &Path, repo: &Path, timeout: Duration) -> Result<PushOutcome> {
+    guarded_push(git, repo, timeout, |_| true)
+}
+
+pub(crate) fn guarded_push(
+    git: &Path,
+    repo: &Path,
+    timeout: Duration,
+    approve: impl FnOnce(&PushTarget) -> bool,
+) -> Result<PushOutcome> {
     let Some(upstream) = upstream_of_head(git, repo)? else {
         return Ok(PushOutcome::NoUpstream);
     };
+    let tip = run_git(git, repo, &["rev-parse", "--verify", &upstream.branch])?;
     let commits = commits_ahead(git, repo, &upstream.branch)?;
+    let urls = run_git(
+        git,
+        repo,
+        &[
+            "remote",
+            "get-url",
+            "--push",
+            "--all",
+            "--",
+            &upstream.remote,
+        ],
+    )?;
+    if !tip.status.success() || !urls.status.success() || urls.stdout.is_empty() {
+        bail!("無法確認目前版本或推送目的地，請檢查遠端設定。");
+    }
+    let target = PushTarget {
+        upstream,
+        tip: String::from_utf8(tip.stdout)?.trim().to_owned(),
+        destinations: urls.stdout,
+    };
+    if !approve(&target) {
+        bail!("本機版本、上游或推送設定已變更。請重新備份。");
+    }
     if commits == 0 {
         return Ok(PushOutcome::UpToDate);
     }
-    push(git, repo, &upstream, timeout)?;
+    push(git, repo, &target, timeout)?;
     Ok(PushOutcome::Pushed { commits })
 }
 
@@ -108,11 +152,12 @@ fn commits_ahead(git: &Path, repo: &Path, branch: &str) -> Result<usize> {
         .context("parse git rev-list --count")
 }
 
-/// The refspec names the branch on both sides, so the result does not depend
+/// The refspec pins the reviewed commit and destination, so it does not depend
 /// on the user's `push.default` and no other branch is ever sent. The two
 /// flags keep `push.followTags` and `push.recurseSubmodules` from sending more.
-fn push(git: &Path, repo: &Path, upstream: &Upstream, timeout: Duration) -> Result<()> {
-    let refspec = format!("{}:{}", upstream.branch, upstream.remote_ref);
+fn push(git: &Path, repo: &Path, target: &PushTarget, timeout: Duration) -> Result<()> {
+    let upstream = &target.upstream;
+    let refspec = format!("{}:{}", target.tip, upstream.remote_ref);
     let mut command = Command::new(git);
     command
         .args(["push", "--no-follow-tags", "--no-recurse-submodules", "--"])
@@ -145,11 +190,17 @@ fn run_with_deadline(mut command: Command, timeout: Duration) -> Result<(ExitSta
         if let Some(status) = child.try_wait().context("wait for git push")? {
             // A helper process may still hold the pipe; do not wait for it forever.
             let text = stderr.recv_timeout(STDERR_WAIT);
-            return Ok((status, text.unwrap_or_else(|_| "(stderr not available)".into())));
+            return Ok((
+                status,
+                text.unwrap_or_else(|_| "(stderr not available)".into()),
+            ));
         }
         if Instant::now() >= deadline {
             stop_with_helpers(&mut child);
-            bail!("git push stopped: {TIMED_OUT} after {} s", timeout.as_secs());
+            bail!(
+                "git push stopped: {TIMED_OUT} after {} s",
+                timeout.as_secs()
+            );
         }
         thread::sleep(POLL_EVERY);
     }
@@ -170,7 +221,9 @@ pub(crate) fn kill_group(leader: u32) {
     #[cfg(unix)]
     {
         let group = format!("-{leader}");
-        let _ = Command::new("/bin/kill").args(["-KILL", "--", &group]).status();
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &group])
+            .status();
     }
     #[cfg(not(unix))]
     let _ = leader;
@@ -208,7 +261,11 @@ mod tests {
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let out = run_git(Path::new("git"), repo, args).unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -232,7 +289,10 @@ mod tests {
         git(&remote, &["init", "--bare", "-b", "main"]);
         let notes = dir.path().join("notes");
         new_repo(&notes);
-        git(&notes, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(
+            &notes,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
         commit_file(&notes, "first.md");
         git(&notes, &["push", "-u", "origin", "main"]);
         (dir, remote, notes)
@@ -243,13 +303,64 @@ mod tests {
     }
 
     #[test]
+    fn retry_approval_cannot_follow_a_replaced_destination_or_a_new_commit() {
+        let (_dir, remote, notes) = remote_and_clone();
+        let (_dir2, other, _notes2) = remote_and_clone();
+        let before = git(&remote, &["rev-parse", "main"]);
+        let untouched = git(&other, &["rev-parse", "main"]);
+        commit_file(&notes, "second.md");
+        let mut saved = None;
+        assert!(guarded_push(Path::new("git"), &notes, SHORT, |target| {
+            saved = Some(target.clone());
+            false
+        })
+        .is_err());
+        let retry = || {
+            guarded_push(Path::new("git"), &notes, SHORT, |target| {
+                saved.as_ref() == Some(target)
+            })
+        };
+        git(
+            &notes,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                other.to_str().unwrap(),
+            ],
+        );
+        assert!(retry().unwrap_err().to_string().contains("已變更"));
+        git(
+            &notes,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                remote.to_str().unwrap(),
+            ],
+        );
+        commit_file(&notes, "third.md");
+        assert!(retry().unwrap_err().to_string().contains("已變更"));
+        assert_eq!(git(&remote, &["rev-parse", "main"]), before);
+        assert_eq!(git(&other, &["rev-parse", "main"]), untouched);
+    }
+
+    #[test]
     fn commits_ahead_of_upstream_are_pushed_then_nothing_is_left() {
         let (_dir, remote, notes) = remote_and_clone();
         assert_eq!(push_now(&notes).unwrap(), PushOutcome::UpToDate);
         commit_file(&notes, "a.md");
         commit_file(&notes, "b.md");
-        assert_eq!(push_now(&notes).unwrap(), PushOutcome::Pushed { commits: 2 });
-        assert_eq!(git(&remote, &["rev-parse", "main"]), git(&notes, &["rev-parse", "HEAD"]));
+        assert_eq!(
+            push_now(&notes).unwrap(),
+            PushOutcome::Pushed { commits: 2 }
+        );
+        assert_eq!(
+            git(&remote, &["rev-parse", "main"]),
+            git(&notes, &["rev-parse", "HEAD"])
+        );
         assert_eq!(push_now(&notes).unwrap(), PushOutcome::UpToDate);
     }
 
@@ -281,7 +392,11 @@ mod tests {
         git(&notes, &["checkout", "-b", "draft", "--track", "main"]);
         commit_file(&notes, "a.md");
         assert_eq!(push_now(&notes).unwrap(), PushOutcome::NoUpstream);
-        assert_eq!(git(&notes, &["rev-parse", "main"]), main_before, "local main did not move");
+        assert_eq!(
+            git(&notes, &["rev-parse", "main"]),
+            main_before,
+            "local main did not move"
+        );
         assert_eq!(git(&remote, &["rev-parse", "main"]), main_before);
     }
 
@@ -291,8 +406,14 @@ mod tests {
         git(&notes, &["config", "push.followTags", "true"]);
         commit_file(&notes, "a.md");
         git(&notes, &["tag", "-a", "v1", "-m", "v1"]);
-        assert_eq!(push_now(&notes).unwrap(), PushOutcome::Pushed { commits: 1 });
-        assert_eq!(git(&remote, &["rev-parse", "main"]), git(&notes, &["rev-parse", "HEAD"]));
+        assert_eq!(
+            push_now(&notes).unwrap(),
+            PushOutcome::Pushed { commits: 1 }
+        );
+        assert_eq!(
+            git(&remote, &["rev-parse", "main"]),
+            git(&notes, &["rev-parse", "HEAD"])
+        );
         assert_eq!(git(&remote, &["tag", "--list"]), "", "the tag was not sent");
     }
 
@@ -310,7 +431,10 @@ mod tests {
     fn newer_remote_rejects_the_push_and_is_never_overwritten() {
         let (dir, remote, notes) = remote_and_clone();
         let other = dir.path().join("other");
-        git(dir.path(), &["clone", remote.to_str().unwrap(), other.to_str().unwrap()]);
+        git(
+            dir.path(),
+            &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+        );
         git(&other, &["config", "user.email", "test@example.com"]);
         git(&other, &["config", "user.name", "Test"]);
         commit_file(&other, "elsewhere.md");
@@ -321,9 +445,20 @@ mod tests {
         let local_head = git(&notes, &["rev-parse", "HEAD"]);
         let err = format!("{:#}", push_now(&notes).unwrap_err());
         assert!(err.contains("rejected"), "{err}");
-        assert_eq!(git(&remote, &["rev-parse", "main"]), remote_head, "remote untouched");
-        assert_eq!(git(&notes, &["rev-parse", "HEAD"]), local_head, "local commit kept");
-        assert!(push_now(&notes).is_err(), "still ahead, so it is tried again");
+        assert_eq!(
+            git(&remote, &["rev-parse", "main"]),
+            remote_head,
+            "remote untouched"
+        );
+        assert_eq!(
+            git(&notes, &["rev-parse", "HEAD"]),
+            local_head,
+            "local commit kept"
+        );
+        assert!(
+            push_now(&notes).is_err(),
+            "still ahead, so it is tried again"
+        );
     }
 
     #[test]
@@ -331,11 +466,24 @@ mod tests {
         let (_dir, remote, notes) = remote_and_clone();
         git(&notes, &["config", "push.default", "matching"]);
         git(&notes, &["branch", "draft"]);
-        git(&notes, &["checkout", "-b", "local-name", "--track", "origin/main"]);
+        git(
+            &notes,
+            &["checkout", "-b", "local-name", "--track", "origin/main"],
+        );
         commit_file(&notes, "a.md");
-        assert_eq!(push_now(&notes).unwrap(), PushOutcome::Pushed { commits: 1 });
-        assert_eq!(git(&remote, &["rev-parse", "main"]), git(&notes, &["rev-parse", "HEAD"]));
-        assert_eq!(git(&remote, &["branch", "--list"]), "* main", "no other branch was sent");
+        assert_eq!(
+            push_now(&notes).unwrap(),
+            PushOutcome::Pushed { commits: 1 }
+        );
+        assert_eq!(
+            git(&remote, &["rev-parse", "main"]),
+            git(&notes, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            git(&remote, &["branch", "--list"]),
+            "* main",
+            "no other branch was sent"
+        );
     }
 
     #[test]
@@ -345,13 +493,22 @@ mod tests {
         fs::create_dir(&remote).unwrap();
         git(&remote, &["init", "--bare", "-b", "main"]);
         let notes = dir.path().join("notes");
-        git(dir.path(), &["clone", remote.to_str().unwrap(), notes.to_str().unwrap()]);
+        git(
+            dir.path(),
+            &["clone", remote.to_str().unwrap(), notes.to_str().unwrap()],
+        );
         git(&notes, &["config", "user.email", "test@example.com"]);
         git(&notes, &["config", "user.name", "Test"]);
         git(&notes, &["checkout", "-B", "main"]);
         commit_file(&notes, "a.md");
-        assert_eq!(push_now(&notes).unwrap(), PushOutcome::Pushed { commits: 1 });
-        assert_eq!(git(&remote, &["rev-parse", "main"]), git(&notes, &["rev-parse", "HEAD"]));
+        assert_eq!(
+            push_now(&notes).unwrap(),
+            PushOutcome::Pushed { commits: 1 }
+        );
+        assert_eq!(
+            git(&remote, &["rev-parse", "main"]),
+            git(&notes, &["rev-parse", "HEAD"])
+        );
     }
 
     #[test]
@@ -371,7 +528,10 @@ mod tests {
         let started = Instant::now();
         let err = run_with_deadline(command, Duration::from_millis(300)).unwrap_err();
         assert!(format!("{err:#}").contains(TIMED_OUT), "{err:#}");
-        assert!(started.elapsed() < Duration::from_secs(10), "did not wait for the command");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "did not wait for the command"
+        );
     }
 
     #[cfg(unix)]
@@ -386,7 +546,10 @@ mod tests {
 
         let helper = fs::read_to_string(&pid_file).unwrap().trim().to_string();
         let is_alive = || {
-            let probe = Command::new("/bin/kill").args(["-0", &helper]).output().unwrap();
+            let probe = Command::new("/bin/kill")
+                .args(["-0", &helper])
+                .output()
+                .unwrap();
             probe.status.success()
         };
         let waited = Instant::now();

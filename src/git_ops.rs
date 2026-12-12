@@ -5,7 +5,10 @@ use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitOutcome {
-    Committed { files: usize, message: String },
+    Committed {
+        files: usize,
+        message: String,
+    },
     SkippedNoChanges,
     SkippedStagedPresent,
     SkippedBusyState(String),
@@ -14,7 +17,11 @@ pub enum CommitOutcome {
     SkippedNotRepoRoot(PathBuf),
 }
 
-pub fn run_git<S: AsRef<OsStr>>(git: &Path, repo: &Path, args: &[S]) -> Result<std::process::Output> {
+pub fn run_git<S: AsRef<OsStr>>(
+    git: &Path,
+    repo: &Path,
+    args: &[S],
+) -> Result<std::process::Output> {
     Command::new(git)
         .args(args)
         .current_dir(repo)
@@ -132,21 +139,29 @@ pub fn has_staged_changes(lines: &[String]) -> bool {
 pub fn is_busy_state(git: &Path, repo: &Path) -> Result<Option<String>> {
     let git_dir_out = run_git(git, repo, &["rev-parse", "--git-dir"])?;
     if !git_dir_out.status.success() {
-        return Ok(None);
+        bail!(
+            "無法確認 Git 作業狀態：{}",
+            String::from_utf8_lossy(&git_dir_out.stderr).trim()
+        );
     }
-    let git_dir_raw = String::from_utf8_lossy(&git_dir_out.stdout);
-    let git_dir_path = Path::new(git_dir_raw.trim());
+    let raw = git_dir_out
+        .stdout
+        .strip_suffix(b"\n")
+        .unwrap_or(&git_dir_out.stdout);
+    let git_dir_path = path_from_bytes(raw);
     let git_dir = if git_dir_path.is_absolute() {
-        git_dir_path.to_path_buf()
+        git_dir_path.clone()
     } else {
         repo.join(git_dir_path)
     };
     for name in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
         "REBASE_HEAD",
         "rebase-merge",
         "rebase-apply",
+        "sequencer",
     ] {
         if git_dir.join(name).exists() {
             return Ok(Some(name.to_string()));
@@ -155,20 +170,39 @@ pub fn is_busy_state(git: &Path, repo: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn count_paths(lines: &[String]) -> usize {
-    lines
-        .iter()
-        .filter_map(|line| {
-            if line.len() < 4 {
-                return None;
-            }
-            // format: XY PATH or XY ORIG -> PATH
-            Some(1usize)
+mod backup_index;
+
+pub fn is_note_asset(path: &Path) -> bool {
+    use std::path::Component;
+    if !path.components().all(|component| match component {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            !name.starts_with('.') && name != "target" && name != "node_modules"
+        }
+        _ => false,
+    }) {
+        return false;
+    }
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "pdf"
+            )
         })
-        .sum()
 }
 
 pub fn auto_commit(git: &Path, repo: &Path, skip_if_staged: bool) -> Result<CommitOutcome> {
+    auto_commit_scoped(git, repo, skip_if_staged, false)
+}
+
+pub fn auto_commit_scoped(
+    git: &Path,
+    repo: &Path,
+    skip_if_staged: bool,
+    notes_only: bool,
+) -> Result<CommitOutcome> {
     ensure_git_repo(git, repo)?;
     // Before anything is staged: `git add -A` would cover the whole outer repo.
     if let Some(root) = outer_repo_root(git, repo)? {
@@ -179,41 +213,7 @@ pub fn auto_commit(git: &Path, repo: &Path, skip_if_staged: bool) -> Result<Comm
         return Ok(CommitOutcome::SkippedBusyState(busy));
     }
 
-    let before = status_porcelain(git, repo)?;
-    if before.is_empty() {
-        return Ok(CommitOutcome::SkippedNoChanges);
-    }
-    if skip_if_staged && has_staged_changes(&before) {
-        return Ok(CommitOutcome::SkippedStagedPresent);
-    }
-
-    let add = run_git(git, repo, &["add", "-A"])?;
-    if !add.status.success() {
-        bail!(
-            "git add failed: {}",
-            String::from_utf8_lossy(&add.stderr).trim()
-        );
-    }
-
-    let staged = status_porcelain(git, repo)?;
-    let staged_only: Vec<String> = staged
-        .into_iter()
-        .filter(|l| has_staged_changes(std::slice::from_ref(l)))
-        .collect();
-    if staged_only.is_empty() {
-        return Ok(CommitOutcome::SkippedNoChanges);
-    }
-
-    let files = count_paths(&staged_only);
-    let message = format!("update {files} files");
-    let commit = run_git(git, repo, &["commit", "-m", &message])?;
-    if !commit.status.success() {
-        bail!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&commit.stderr).trim()
-        );
-    }
-    Ok(CommitOutcome::Committed { files, message })
+    backup_index::commit(git, repo, skip_if_staged, notes_only)
 }
 
 #[cfg(test)]
@@ -236,6 +236,61 @@ mod tests {
         run_git(git_bin(), repo, &["config", "user.name", "Test"]).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn whole_folder_backup_does_not_publish_editor_recovery_files() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        ensure_git_repo(git_bin(), repo).unwrap();
+        configure_identity(repo);
+        fs::create_dir(repo.join("sub")).unwrap();
+        for name in [
+            "note.md",
+            ".harness-desktop-100-1.bak",
+            "sub/.harness-desktop-100-2.bak.check",
+        ] {
+            fs::write(repo.join(name), "fixture").unwrap();
+        }
+        assert!(matches!(
+            auto_commit(git_bin(), repo, true).unwrap(),
+            CommitOutcome::Committed { files: 1, .. }
+        ));
+        let tree = run_git(git_bin(), repo, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
+        assert_eq!(tree.stdout, b"note.md\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_commit_does_not_leave_staging_and_can_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        ensure_git_repo(git_bin(), repo).unwrap();
+        configure_identity(repo);
+        fs::write(repo.join("a.md"), "initial").unwrap();
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(auto_commit(git_bin(), repo, true).is_err());
+        assert!(!has_staged_changes(
+            &status_porcelain(git_bin(), repo).unwrap()
+        ));
+        fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(matches!(
+            auto_commit(git_bin(), repo, true).unwrap(),
+            CommitOutcome::Committed { .. }
+        ));
+        fs::write(repo.join("a.md"), "second").unwrap();
+        assert!(matches!(
+            auto_commit(git_bin(), repo, true).unwrap(),
+            CommitOutcome::Committed { .. }
+        ));
+        assert_eq!(
+            auto_commit(git_bin(), repo, true).unwrap(),
+            CommitOutcome::SkippedNoChanges
+        );
+    }
+
     #[test]
     fn init_and_commit_counts_files() {
         let dir = tempdir().unwrap();
@@ -254,6 +309,138 @@ mod tests {
         }
         let again = auto_commit(git_bin(), repo, true).unwrap();
         assert_eq!(again, CommitOutcome::SkippedNoChanges);
+    }
+
+    #[test]
+    fn scoped_backup_includes_only_notes_assets_and_their_deletions() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        ensure_git_repo(git_bin(), repo).unwrap();
+        configure_identity(repo);
+        for path in ["a.MD", "photo.PNG", "code.rs", ".hidden.md", "colon[x].md"] {
+            fs::write(repo.join(path), "fixture").unwrap();
+        }
+        fs::create_dir(repo.join("target")).unwrap();
+        fs::write(repo.join("target/out.md"), "excluded").unwrap();
+        assert!(matches!(
+            auto_commit_scoped(git_bin(), repo, true, true).unwrap(),
+            CommitOutcome::Committed { files: 3, .. }
+        ));
+        let tree = run_git(git_bin(), repo, &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
+        let text = String::from_utf8(tree.stdout).unwrap();
+        assert!(text.contains("photo.PNG") && text.contains("colon[x].md"));
+        assert!(!text.contains("code.rs") && !text.contains("hidden") && !text.contains("target"));
+        fs::remove_file(repo.join("a.MD")).unwrap();
+        assert!(matches!(
+            auto_commit_scoped(git_bin(), repo, true, true).unwrap(),
+            CommitOutcome::Committed { files: 1, .. }
+        ));
+        assert_eq!(
+            auto_commit_scoped(git_bin(), repo, true, true).unwrap(),
+            CommitOutcome::SkippedNoChanges
+        );
+        assert!(!has_staged_changes(
+            &status_porcelain(git_bin(), repo).unwrap()
+        ));
+    }
+
+    #[test]
+    fn scoped_backup_rejects_a_note_replaced_by_a_directory_with_code() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        ensure_git_repo(git_bin(), repo).unwrap();
+        configure_identity(repo);
+        fs::write(repo.join("a.md"), "note").unwrap();
+        auto_commit_scoped(git_bin(), repo, true, true).unwrap();
+        let head = head_of(repo);
+        fs::remove_file(repo.join("a.md")).unwrap();
+        fs::create_dir(repo.join("a.md")).unwrap();
+        fs::write(repo.join("a.md/private.rs"), "must not commit").unwrap();
+        assert!(auto_commit_scoped(git_bin(), repo, true, true).is_err());
+        assert_eq!(head_of(repo), head);
+        assert!(!has_staged_changes(
+            &status_porcelain(git_bin(), repo).unwrap()
+        ));
+    }
+
+    #[test]
+    fn manual_index_and_an_existing_index_lock_are_preserved() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        ensure_git_repo(git_bin(), repo).unwrap();
+        configure_identity(repo);
+        fs::write(repo.join("manual.md"), "staged").unwrap();
+        run_git(git_bin(), repo, &["add", "manual.md"]).unwrap();
+        let index = repo.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        assert_eq!(
+            auto_commit_scoped(git_bin(), repo, false, true).unwrap(),
+            CommitOutcome::SkippedStagedPresent
+        );
+        assert_eq!(before, fs::read(&index).unwrap());
+        fs::write(repo.join(".git/index.lock"), "other writer").unwrap();
+        assert!(auto_commit(git_bin(), repo, false).is_err());
+        assert_eq!(
+            fs::read_to_string(repo.join(".git/index.lock")).unwrap(),
+            "other writer"
+        );
+        assert_eq!(before, fs::read(&index).unwrap());
+    }
+
+    #[test]
+    fn active_git_operations_and_hidden_asset_paths_are_skipped() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        ensure_git_repo(git_bin(), repo).unwrap();
+        fs::write(repo.join("a.md"), "fixture").unwrap();
+        fs::write(repo.join(".git/REVERT_HEAD"), "fixture").unwrap();
+        assert_eq!(
+            auto_commit(git_bin(), repo, true).unwrap(),
+            CommitOutcome::SkippedBusyState("REVERT_HEAD".into())
+        );
+        for path in [
+            "/absolute.md",
+            "../other.md",
+            ".private/a.md",
+            "target/a.md",
+            "node_modules/a.md",
+            "notes/code.rs",
+        ] {
+            assert!(!is_note_asset(Path::new(path)), "{path}");
+        }
+        for path in ["notes/我的筆記.MARKDOWN", "notes/image.JPEG", "docs/a.pdf"] {
+            assert!(is_note_asset(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_hook_cannot_stage_into_the_real_index_concurrently() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        ensure_git_repo(git_bin(), repo).unwrap();
+        configure_identity(repo);
+        fs::write(repo.join("a.md"), "fixture").unwrap();
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh\nunset GIT_INDEX_FILE\nif git add -A 2>/dev/null; then exit 1; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            auto_commit(git_bin(), repo, true).unwrap(),
+            CommitOutcome::Committed { .. }
+        ));
+        assert!(status_porcelain(git_bin(), repo).unwrap().is_empty());
+        assert!(!repo.join(".git/index.lock").exists());
+        fs::write(repo.join("a.md"), "second").unwrap();
+        run_git(git_bin(), repo, &["add", "a.md"]).unwrap();
+        let before = fs::read(repo.join(".git/index")).unwrap();
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(auto_commit(git_bin(), repo, false).is_err());
+        assert_eq!(before, fs::read(repo.join(".git/index")).unwrap());
     }
 
     #[test]
@@ -299,7 +486,10 @@ mod tests {
         let status = status_porcelain(git_bin(), outer).unwrap();
         assert!(!has_staged_changes(&status), "nothing staged: {status:?}");
         assert!(!notes.join(".git").exists(), "no nested repo created");
-        assert_eq!(fs::read_to_string(outer.join("code.rs")).unwrap(), "changed outside the notes\n");
+        assert_eq!(
+            fs::read_to_string(outer.join("code.rs")).unwrap(),
+            "changed outside the notes\n"
+        );
     }
 
     #[cfg(unix)]
@@ -314,7 +504,10 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         fs::write(real.join("a.md"), "x\n").unwrap();
         let out = auto_commit(git_bin(), &link, true).unwrap();
-        assert!(matches!(out, CommitOutcome::Committed { files: 1, .. }), "{out:?}");
+        assert!(
+            matches!(out, CommitOutcome::Committed { files: 1, .. }),
+            "{out:?}"
+        );
         assert!(last_commit_time(git_bin(), &real).is_some());
     }
 
@@ -328,7 +521,12 @@ mod tests {
         // Inside .git there is no work tree, so the root cannot be found.
         assert!(outer_repo_root(git_bin(), &repo.join(".git")).is_err());
         assert!(auto_commit(git_bin(), &repo.join(".git"), true).is_err());
-        assert!(run_git(git_bin(), repo, &["rev-parse", "--verify", "-q", "HEAD"]).unwrap().stdout.is_empty());
+        assert!(
+            run_git(git_bin(), repo, &["rev-parse", "--verify", "-q", "HEAD"])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
     }
 
     #[test]
@@ -339,7 +537,10 @@ mod tests {
         ensure_git_repo(git_bin(), &repo).unwrap();
         configure_identity(&repo);
         fs::write(repo.join("a.md"), "x\n").unwrap();
-        assert!(matches!(auto_commit(git_bin(), &repo, true).unwrap(), CommitOutcome::Committed { .. }));
+        assert!(matches!(
+            auto_commit(git_bin(), &repo, true).unwrap(),
+            CommitOutcome::Committed { .. }
+        ));
     }
 
     #[test]

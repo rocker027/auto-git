@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A first answer from a cold CLI can take a minute; a stuck sign-in should not hang forever.
 pub const AI_TIMEOUT: Duration = Duration::from_secs(240);
@@ -92,6 +92,7 @@ pub fn find_agent(search_path: &OsStr) -> Option<(Agent, PathBuf)> {
 pub struct Problem {
     pub folder: PathBuf,
     pub cause: String,
+    pub started_at: SystemTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,7 +266,8 @@ pub struct AiAssist {
     /// The last answer, or why there is none.
     pub outcome: Option<Result<Answer, String>>,
     /// The folder the last analysis was about.
-    pub asked_about: Option<PathBuf>,
+    pub asked_about: Option<Problem>,
+    pub consent: Option<Problem>,
     /// Process group of the CLI while it runs; 0 when none.
     running: Arc<AtomicU32>,
 }
@@ -281,7 +283,7 @@ impl AiAssist {
         }
         let (sender, receiver) = mpsc::channel();
         let running = self.running.clone();
-        self.asked_about = Some(problem.folder.clone());
+        self.asked_about = Some(problem.clone());
         thread::spawn(move || {
             let _ = sender.send(analyze(&git, &problem, &search_path, &running));
         });
@@ -291,10 +293,9 @@ impl AiAssist {
 
     /// Forgets an answer about a problem that is gone.
     pub fn forget(&mut self) {
-        if !self.is_busy() {
-            self.outcome = None;
-            self.asked_about = None;
-        }
+        self.outcome = None;
+        self.asked_about = None;
+        self.consent = None;
     }
 
     /// Picks up a finished analysis; call once per frame.
@@ -304,11 +305,15 @@ impl AiAssist {
         };
         match receiver.try_recv() {
             Ok(outcome) => {
-                self.outcome = Some(outcome);
+                if self.asked_about.is_some() {
+                    self.outcome = Some(outcome);
+                }
                 self.pending = None;
             }
             Err(TryRecvError::Disconnected) => {
-                self.outcome = Some(Err("AI 分析意外中止".into()));
+                if self.asked_about.is_some() {
+                    self.outcome = Some(Err("AI 分析意外中止".into()));
+                }
                 self.pending = None;
             }
             Err(TryRecvError::Empty) => {}
@@ -364,6 +369,7 @@ mod tests {
         Problem {
             folder: folder.to_path_buf(),
             cause: "git push failed: ! [rejected] main -> main (fetch first)".into(),
+            started_at: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -500,6 +506,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    #[test]
+    fn invalidated_running_answer_is_never_published() {
+        let mut assist = AiAssist::default();
+        let (sender, receiver) = mpsc::channel();
+        assist.pending = Some(receiver);
+        assist.asked_about = Some(problem(Path::new("/fixture")));
+        assist.forget();
+        sender
+            .send(Ok(Answer {
+                agent: "Claude",
+                text: "stale".into(),
+            }))
+            .unwrap();
+        assist.poll();
+        assert!(assist.outcome.is_none());
+        assert!(assist.asked_about.is_none());
+        assert!(!assist.is_busy());
+    }
+
     #[cfg(unix)]
     #[test]
     fn analysis_runs_in_the_background_and_reports_back() {
@@ -525,7 +550,10 @@ mod tests {
                 text: "## 原因".into()
             }
         );
-        assert_eq!(assist.asked_about.as_deref(), Some(dir.path()));
+        assert_eq!(
+            assist.asked_about.as_ref().map(|p| p.folder.as_path()),
+            Some(dir.path())
+        );
         assist.forget();
         assert!(assist.outcome.is_none() && assist.asked_about.is_none());
     }

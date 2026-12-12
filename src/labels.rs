@@ -41,28 +41,40 @@ fn search_heading(hit: &SearchHit, counts: &HashMap<String, usize>) -> String {
 /// Only extend the folder caption while another visible row would look the same.
 pub fn hit_rows(hits: &[&SearchHit]) -> Vec<(String, String)> {
     let counts = title_counts(hits.iter().copied());
-    let headings: Vec<_> = hits.iter().map(|hit| search_heading(hit, &counts)).collect();
+    let headings: Vec<_> = hits
+        .iter()
+        .map(|hit| search_heading(hit, &counts))
+        .collect();
     let mut folders: HashMap<&str, Vec<&Path>> = HashMap::new();
     for (hit, heading) in hits.iter().zip(&headings) {
         if let Some(parent) = hit.file.parent() {
             folders.entry(heading).or_default().push(parent);
         }
     }
-    hits.iter().zip(&headings).map(|(hit, heading)| {
-        let caption = hit.file.parent().map(|parent| {
-            let mut caption = parent;
-            for prefix in parent.ancestors().skip(1) {
-                let suffix = parent.strip_prefix(prefix).expect("ancestor of the parent");
-                caption = suffix;
-                if !folders[heading.as_str()].iter()
-                    .any(|other| *other != parent && other.ends_with(suffix)) {
-                    break;
-                }
-            }
-            caption.display().to_string()
-        }).unwrap_or_default();
-        (heading.clone(), caption)
-    }).collect()
+    hits.iter()
+        .zip(&headings)
+        .map(|(hit, heading)| {
+            let caption = hit
+                .file
+                .parent()
+                .map(|parent| {
+                    let mut caption = parent;
+                    for prefix in parent.ancestors().skip(1) {
+                        let suffix = parent.strip_prefix(prefix).expect("ancestor of the parent");
+                        caption = suffix;
+                        if !folders[heading.as_str()]
+                            .iter()
+                            .any(|other| *other != parent && other.ends_with(suffix))
+                        {
+                            break;
+                        }
+                    }
+                    caption.display().to_string()
+                })
+                .unwrap_or_default();
+            (heading.clone(), caption)
+        })
+        .collect()
 }
 
 fn single_line(text: &str) -> String {
@@ -96,10 +108,13 @@ mod tests {
         let same = sample_hit("/work/daily.md", Some("日記"));
         assert_eq!(hit_label(&daily, &[daily.clone(), same]), "日記 · daily.md");
         let untitled = sample_hit("/notes/loose.md", None);
-        assert_eq!(hit_label(&untitled, &[untitled.clone()]), "loose.md");
+        assert_eq!(
+            hit_label(&untitled, std::slice::from_ref(&untitled)),
+            "loose.md"
+        );
         let wrapped = sample_hit("/notes/intent.md", Some("Intent — 第 2 批\n；下一行不換行"));
         assert_eq!(
-            hit_label(&wrapped, &[wrapped.clone()]),
+            hit_label(&wrapped, std::slice::from_ref(&wrapped)),
             "Intent — 第 2 批 ；下一行不換行"
         );
     }
@@ -111,12 +126,15 @@ mod tests {
         let own = sample_hit("/work/project-c/own/plan.md", Some("計畫"));
         let unique = sample_hit("/work/project-d/reviews/other.md", Some("其他"));
         let rows = hit_rows(&[&a, &b, &own, &unique]);
-        assert_eq!(rows, [
-            ("計畫 · plan.md".to_owned(), "project-a/reviews".to_owned()),
-            ("計畫 · plan.md".to_owned(), "project-b/reviews".to_owned()),
-            ("計畫 · plan.md".to_owned(), "own".to_owned()),
-            ("其他".to_owned(), "reviews".to_owned()),
-        ]);
+        assert_eq!(
+            rows,
+            [
+                ("計畫 · plan.md".to_owned(), "project-a/reviews".to_owned()),
+                ("計畫 · plan.md".to_owned(), "project-b/reviews".to_owned()),
+                ("計畫 · plan.md".to_owned(), "own".to_owned()),
+                ("其他".to_owned(), "reviews".to_owned()),
+            ]
+        );
         assert_eq!(hit_rows(&[&a])[0], ("計畫".into(), "reviews".into()));
     }
 

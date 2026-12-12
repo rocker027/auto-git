@@ -92,7 +92,11 @@ fn installed_manager_round_trip_in_isolated_home() -> Result<()> {
         vec!["add", "-A"],
         vec!["commit", "--quiet", "-m", "fixture"],
     ] {
-        let status = Command::new("git").arg("-C").arg(&source).args(args).status()?;
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(args)
+            .status()?;
         assert!(status.success());
     }
     let editor = crate::harness_source::Source::open(&source)?;
@@ -153,7 +157,9 @@ fn installed_manager_round_trip_in_isolated_home() -> Result<()> {
         panic!("deployed label was reused");
     };
     let note = bump.commit(&editor)?;
-    let label = fs::read_to_string(source.join(VERSION_PATH))?.trim().to_owned();
+    let label = fs::read_to_string(source.join(VERSION_PATH))?
+        .trim()
+        .to_owned();
     assert!(note.contains(&label), "{note}");
     // The second press after the new preview reuses the unpublished label.
     assert!(matches!(
@@ -163,7 +169,10 @@ fn installed_manager_round_trip_in_isolated_home() -> Result<()> {
     let plan = runtime.plan(&source, Scope::Instructions)?;
     assert!(runtime.publish(&plan)?.verified);
     let (_, instructions, _) = &runtime.identity()?.clis[1];
-    assert!(instructions.starts_with(&format!("{label}（")), "{instructions}");
+    assert!(
+        instructions.starts_with(&format!("{label}（")),
+        "{instructions}"
+    );
     // Once published, the next change needs another label.
     assert!(matches!(
         next_release_version(&runtime, &editor)?,
@@ -274,10 +283,18 @@ esac
     assert_eq!(plan.change_count, 1);
     assert_eq!(plan.warning_count, 2);
     for detail in [
-        "/full/location/example", "/old/location", "fixture warning",
-        "上次的技能快照無法取得", "技能 codex（新增）  sample", &release, &plan.hash,
+        "/full/location/example",
+        "/old/location",
+        "fixture warning",
+        "上次的技能快照無法取得",
+        "技能 codex（新增）  sample",
+        &release,
+        &plan.hash,
     ] {
-        assert!(plan.summary.contains(detail), "missing preview detail {detail}");
+        assert!(
+            plan.summary.contains(detail),
+            "missing preview detail {detail}"
+        );
     }
     assert!(!plan.summary.contains("/already/current"));
     let expected = json!({"release_hash":release,"skills_release_hash":release});
@@ -322,12 +339,22 @@ fn retention_prunes_only_confirmed_unused_fixture_releases() -> Result<()> {
         );
     }
     let activate = |hash: &str| -> Result<()> {
-        fs::write(runtime.state.join("active.json"), serde_json::to_vec(&json!({
-            "schema": 1, "clis": {"codex": {"release": releases.join(hash)}}
-        }))?)?;
+        fs::write(
+            runtime.state.join("active.json"),
+            serde_json::to_vec(&json!({
+                "schema": 1, "clis": {"codex": {"release": releases.join(hash)}}
+            }))?,
+        )?;
         Ok(())
     };
     activate(&hashes[0])?;
+    for keep in [1, 3, 5] {
+        let kept = runtime.retention_plan_with_keep(keep)?;
+        assert_eq!(kept.keep, keep);
+        assert!(kept.retained.len() >= keep.min(2) as usize);
+    }
+    assert!(!runtime.retention_plan_with_keep(3)?.can_prune());
+    assert!(runtime.retention_plan_with_keep(2).is_err());
     let stale = runtime.retention_plan()?;
     assert_eq!(stale.candidates.len(), 1);
     assert_eq!(stale.candidates[0].hash, hashes[1]);

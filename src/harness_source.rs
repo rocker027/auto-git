@@ -13,6 +13,15 @@ use std::process::Command;
 
 const PROFILE: &str = "profiles/harness.json";
 
+/// Notes share the same directory-relative atomic exchange and metadata preservation
+/// as configuration files. No Harness discovery or source management is involved.
+#[cfg(target_os = "macos")]
+pub(crate) fn replace_note(path: &Path, original: &str, updated: &str) -> Result<Option<String>> {
+    let dir = Checkout::open(path.parent().context("缺少筆記目錄")?)?;
+    let name = Path::new(path.file_name().context("缺少筆記檔名")?);
+    dir.replace(name, original, updated)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentKind {
     Profile,

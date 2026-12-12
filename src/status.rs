@@ -53,7 +53,10 @@ pub fn backup_status(state: &BackupState, now: SystemTime) -> StatusLine {
     if let Some(problem) = first_problem(report) {
         return problem;
     }
-    if state.last_saved_at.is_some_and(|saved| saved >= report.started_at) {
+    if state
+        .last_saved_at
+        .is_some_and(|saved| saved >= report.started_at)
+    {
         if state.is_paused {
             return StatusLine {
                 tone: Tone::Quiet,
@@ -64,7 +67,9 @@ pub fn backup_status(state: &BackupState, now: SystemTime) -> StatusLine {
         return StatusLine {
             tone: Tone::Quiet,
             text: "◔ 已存檔，等下次備份".into(),
-            detail: Some("下次自動備份時會建立版本。要馬上建立，請按「備份」分頁的「立即備份」。".into()),
+            detail: Some(
+                "下次自動備份時會建立版本。要馬上建立，請按「備份」分頁的「立即備份」。".into(),
+            ),
         };
     }
     backed_up_line(report, now)
@@ -92,11 +97,27 @@ fn backed_up_line(report: &BackupReport, now: SystemTime) -> StatusLine {
     }
 }
 
-fn backed_up_word(report: &BackupReport) -> &'static str {
-    if is_all_pushed(&report.pushes) {
-        "已備份並推送"
+fn backed_up_word(report: &BackupReport) -> String {
+    use crate::{git_push::PushOutcome, scheduler::FolderPush};
+    let expected = crate::scheduler::pushable_folders(report);
+    let reached = expected
+        .iter()
+        .filter(|path| {
+            report.pushes.iter().any(|(folder, result)| {
+                folder == *path
+                    && matches!(
+                        result,
+                        FolderPush::Done(PushOutcome::Pushed { .. } | PushOutcome::UpToDate)
+                    )
+            })
+        })
+        .count();
+    if reached == expected.len() && reached > 0 && is_all_pushed(&report.pushes) {
+        "已備份並推送".into()
+    } else if reached > 0 {
+        format!("已備份 · 遠端 {reached}/{}", expected.len())
     } else {
-        "已備份"
+        "已備份".into()
     }
 }
 
@@ -141,7 +162,7 @@ fn first_problem(report: &BackupReport) -> Option<StatusLine> {
 }
 
 /// Short text and full cause for a folder that was not backed up.
-fn folder_problem(folder: &Path, result: &FolderBackup) -> Option<(String, String)> {
+pub(crate) fn folder_problem(folder: &Path, result: &FolderBackup) -> Option<(String, String)> {
     let name = folder_name(folder);
     let path = folder.display();
     match result {
@@ -203,6 +224,7 @@ mod tests {
 
     fn report(results: Vec<(&str, FolderBackup)>, at: SystemTime) -> BackupReport {
         BackupReport {
+            versions: Default::default(),
             started_at: at,
             finished_at: at,
             folders: results
@@ -223,6 +245,24 @@ mod tests {
             editor_dirty: false,
             last_saved_at: None,
         }
+    }
+
+    #[test]
+    fn partial_push_never_claims_every_folder_reached_the_remote() {
+        use crate::{git_push::PushOutcome, scheduler::FolderPush};
+        let now = SystemTime::now();
+        let clean = FolderBackup::Done(CommitOutcome::SkippedNoChanges);
+        let mut done = report(vec![("/a", clean.clone()), ("/b", clean)], now);
+        done.last_commit_at = Some(now);
+        done.pushes = vec![("/a".into(), FolderPush::Done(PushOutcome::UpToDate))];
+        let line = backup_status(&state(Some(&done)), now);
+        assert!(!line.text.contains("已備份並推送"), "{line:?}");
+        assert!(line.text.contains("1/2"));
+        done.pushes
+            .push(("/other".into(), FolderPush::Done(PushOutcome::UpToDate)));
+        assert!(!backup_status(&state(Some(&done)), now)
+            .text
+            .contains("已備份並推送"));
     }
 
     /// The age is of the newest version, not of the last check (changed 2026-11-10).
@@ -246,18 +286,30 @@ mod tests {
         use crate::scheduler::FolderPush;
         let now = SystemTime::now();
         let mut done = report(
-            vec![("/n/Wiki", FolderBackup::Done(CommitOutcome::SkippedNoChanges))],
+            vec![(
+                "/n/Wiki",
+                FolderBackup::Done(CommitOutcome::SkippedNoChanges),
+            )],
             now - Duration::from_secs(60),
         );
         done.last_commit_at = Some(now - Duration::from_secs(120));
-        done.pushes = vec![(PathBuf::from("/n/Wiki"), FolderPush::Done(PushOutcome::UpToDate))];
+        done.pushes = vec![(
+            PathBuf::from("/n/Wiki"),
+            FolderPush::Done(PushOutcome::UpToDate),
+        )];
         let status = backup_status(&state(Some(&done)), now);
         assert_eq!(status.text, "✓ 已備份並推送 · 2 分鐘前");
         assert!(status.detail.unwrap().contains("「Wiki」已推送到遠端"));
 
-        done.pushes = vec![(PathBuf::from("/n/Wiki"), FolderPush::Done(PushOutcome::NoUpstream))];
+        done.pushes = vec![(
+            PathBuf::from("/n/Wiki"),
+            FolderPush::Done(PushOutcome::NoUpstream),
+        )];
         let status = backup_status(&state(Some(&done)), now);
-        assert_eq!(status.text, "✓ 已備份 · 2 分鐘前", "nothing reached a remote");
+        assert_eq!(
+            status.text, "✓ 已備份 · 2 分鐘前",
+            "nothing reached a remote"
+        );
         assert!(status.detail.unwrap().contains("只備份在這台電腦"));
     }
 
@@ -267,20 +319,30 @@ mod tests {
         let now = SystemTime::now();
         let mut done = report(
             vec![
-                ("/n/Wiki", FolderBackup::Done(CommitOutcome::SkippedNoChanges)),
+                (
+                    "/n/Wiki",
+                    FolderBackup::Done(CommitOutcome::SkippedNoChanges),
+                ),
                 ("/n/Work", FolderBackup::Missing),
             ],
             now,
         );
         let rejected = "git push failed: ! [rejected] HEAD -> main (fetch first)";
-        done.pushes = vec![(PathBuf::from("/n/Wiki"), FolderPush::Failed(rejected.into()))];
+        done.pushes = vec![(
+            PathBuf::from("/n/Wiki"),
+            FolderPush::Failed(rejected.into()),
+        )];
         let status = backup_status(&state(Some(&done)), now);
         assert_eq!(status.tone, Tone::Problem);
         assert_eq!(status.text, "⚠ 找不到「Work」");
         assert!(status.detail.unwrap().contains("fetch first"));
 
         let (folder, cause) = first_problem_cause(&done).unwrap();
-        assert_eq!(folder, PathBuf::from("/n/Work"), "the shown problem comes first");
+        assert_eq!(
+            folder,
+            PathBuf::from("/n/Work"),
+            "the shown problem comes first"
+        );
         assert!(cause.contains("資料夾不見了"));
 
         done.folders.pop();
@@ -307,7 +369,10 @@ mod tests {
             vec![("/n", FolderBackup::Done(CommitOutcome::SkippedNoChanges))],
             now - Duration::from_secs(180),
         );
-        assert_eq!(backup_status(&state(Some(&done)), now).text, "✓ 已檢查 · 3 分鐘前");
+        assert_eq!(
+            backup_status(&state(Some(&done)), now).text,
+            "✓ 已檢查 · 3 分鐘前"
+        );
     }
 
     #[test]
@@ -324,7 +389,11 @@ mod tests {
         assert_eq!(status.tone, Tone::Quiet);
         assert_eq!(status.text, "◔ 已存檔，等下次備份");
         s.last_saved_at = Some(now - Duration::from_secs(90));
-        assert_eq!(backup_status(&s, now).text, "✓ 已備份 · 1 分鐘前", "saved before the run");
+        assert_eq!(
+            backup_status(&s, now).text,
+            "✓ 已備份 · 1 分鐘前",
+            "saved before the run"
+        );
     }
 
     #[test]
@@ -333,7 +402,9 @@ mod tests {
         let skipped = report(
             vec![(
                 "/code/app/notes",
-                FolderBackup::Done(CommitOutcome::SkippedNotRepoRoot(PathBuf::from("/code/app"))),
+                FolderBackup::Done(CommitOutcome::SkippedNotRepoRoot(PathBuf::from(
+                    "/code/app",
+                ))),
             )],
             now,
         );
@@ -356,9 +427,15 @@ mod tests {
         let now = SystemTime::now();
         let failed = report(
             vec![
-                ("/a/Notes", FolderBackup::Done(CommitOutcome::SkippedNoChanges)),
+                (
+                    "/a/Notes",
+                    FolderBackup::Done(CommitOutcome::SkippedNoChanges),
+                ),
                 ("/a/Work", FolderBackup::Missing),
-                ("/a/Diary", FolderBackup::Failed("git add failed: boom".into())),
+                (
+                    "/a/Diary",
+                    FolderBackup::Failed("git add failed: boom".into()),
+                ),
             ],
             now,
         );
@@ -373,7 +450,10 @@ mod tests {
     fn git_identity_error_gets_a_plain_fix() {
         let raw = "git commit failed: Author identity unknown\n*** Please tell me who you are.";
         assert_eq!(failure_text("Notes", raw), "請先設定 Git 的名字和 Email");
-        assert_eq!(failure_text("Notes", "spawn git [\"init\"]"), "找不到 Git，請先安裝");
+        assert_eq!(
+            failure_text("Notes", "spawn git [\"init\"]"),
+            "找不到 Git，請先安裝"
+        );
     }
 
     #[test]
@@ -398,7 +478,10 @@ mod tests {
     fn paused_and_running_are_plain() {
         let mut s = state(None);
         s.is_paused = true;
-        assert_eq!(backup_status(&s, SystemTime::now()).text, "‖ 自動備份已暫停");
+        assert_eq!(
+            backup_status(&s, SystemTime::now()).text,
+            "‖ 自動備份已暫停"
+        );
         s.is_paused = false;
         assert_eq!(backup_status(&s, SystemTime::now()).text, "○ 還沒備份");
         s.is_running = true;

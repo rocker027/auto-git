@@ -3,14 +3,14 @@
 use crate::editor::OpenNote;
 use crate::labels::file_name;
 use crate::theme;
-use eframe::egui::{self, vec2, Id, RichText, Sense, Stroke};
+use eframe::egui::{self, vec2, Id, RichText, Sense};
 use std::path::Path;
 use std::time::Instant;
 
 /// Maximum reading and writing column width inside wide windows.
 const DOC_MAX_WIDTH: f32 = 700.0;
 /// Width at which the title and mode switcher sit comfortably on one row.
-const WIDE_HEADER_WIDTH: f32 = 460.0;
+const WIDE_HEADER_WIDTH: f32 = 540.0;
 
 /// TextEdit clears its selection when a navigation control takes focus during IME input.
 pub(crate) struct ComposingField {
@@ -71,6 +71,7 @@ pub(crate) fn replay_ime(ctx: &egui::Context, deferred: &mut Vec<egui::Event>) {
 pub enum ViewMode {
     Edit,
     Preview,
+    Split,
     /// Backed-up versions, read only.
     History,
 }
@@ -93,7 +94,7 @@ pub fn show_editor_header(ui: &mut egui::Ui, editor: &OpenNote, mode: &mut ViewM
 
 fn show_wide_header(ui: &mut egui::Ui, editor: &OpenNote, mode: &mut ViewMode) {
     ui.horizontal(|ui| {
-        let controls_reserve = 248.0;
+        let controls_reserve = 308.0;
         let title_width = (ui.available_width() - controls_reserve).max(120.0);
         ui.allocate_ui_with_layout(
             vec2(title_width, 30.0),
@@ -138,12 +139,17 @@ fn note_context_label(path: &Path) -> String {
 
 fn show_save_state(ui: &mut egui::Ui, is_dirty: bool) {
     let colors = theme::of(ui);
-    let dot_color = if is_dirty { colors.warning } else { colors.success };
+    let dot_color = if is_dirty {
+        colors.warning
+    } else {
+        colors.success
+    };
     let label = if is_dirty { "編輯中" } else { "已儲存" };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-        ui.painter().circle_filled(dot_rect.center(), 3.0, dot_color);
+        ui.painter()
+            .circle_filled(dot_rect.center(), 3.0, dot_color);
         ui.label(RichText::new(label).small().color(colors.secondary));
     });
 }
@@ -153,6 +159,7 @@ fn show_mode_switch(ui: &mut egui::Ui, mode: &mut ViewMode) {
     let segments = [
         (ViewMode::Edit, "編輯", "⌘E"),
         (ViewMode::Preview, "預覽", "⌘E"),
+        (ViewMode::Split, "並排", "同時編輯與預覽"),
         (ViewMode::History, "歷史", "已備份的版本"),
     ];
     crate::controls::segmented(ui, mode, &segments);
@@ -162,7 +169,7 @@ fn show_mode_switch(ui: &mut egui::Ui, mode: &mut ViewMode) {
 pub fn toggled_mode(mode: ViewMode) -> ViewMode {
     match mode {
         ViewMode::Edit => ViewMode::Preview,
-        ViewMode::Preview | ViewMode::History => ViewMode::Edit,
+        ViewMode::Preview | ViewMode::History | ViewMode::Split => ViewMode::Edit,
     }
 }
 
@@ -334,27 +341,6 @@ pub fn resolve_note_link(note: &std::path::Path, url: &str) -> Option<std::path:
     (is_markdown && path.is_file()).then_some(path)
 }
 
-/// Returns true when the user takes the version from disk.
-pub fn show_conflict_banner(ui: &mut egui::Ui) -> bool {
-    let mut reload = false;
-    let warn = ui.visuals().warn_fg_color;
-    theme::centered_column(ui, DOC_MAX_WIDTH, |ui| {
-        egui::Frame::new()
-            .fill(theme::tint(warn, ui))
-            .stroke(Stroke::new(1.0_f32, warn.gamma_multiply(0.35)))
-            .corner_radius(theme::CONTROL_RADIUS)
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("⚠ 這則筆記在別的地方被改過了");
-                    reload = ui.button("改用最新版本").clicked();
-                });
-            });
-        ui.add_space(8.0);
-    });
-    reload
-}
-
 /// Follows input-method composition so autosave never writes unpicked candidates.
 fn track_composing(ui: &egui::Ui, editor: &mut OpenNote) {
     ui.input(|input| {
@@ -399,9 +385,16 @@ mod tests {
         assert_eq!(resolve_note_link(&note, "missing.md"), None);
         assert_eq!(resolve_note_link(&note, "file:///etc/hosts"), None);
         assert_eq!(resolve_note_link(&note, "/etc/hosts"), None);
-        assert_eq!(resolve_note_link(&note, "x-apple.systempreferences:com.apple"), None);
+        assert_eq!(
+            resolve_note_link(&note, "x-apple.systempreferences:com.apple"),
+            None
+        );
         assert_eq!(resolve_note_link(&note, "#heading"), None);
-        assert_eq!(resolve_note_link(&note, "../sub/../a.md"), None, "outside the temp dir");
+        assert_eq!(
+            resolve_note_link(&note, "../sub/../a.md"),
+            None,
+            "outside the temp dir"
+        );
         assert_eq!(
             resolve_note_link(&dir.path().join("sub/other note.md"), "../a.md?x=1"),
             Some(dir.path().join("a.md")),
@@ -440,9 +433,15 @@ mod tests {
         let tasks = preview_height("- [ ] one\n- [x] two\n- [ ] three\n- [ ] four\n");
         assert!(tasks > 40.0 && tasks < touch * 4.0, "task list: {tasks}");
         let table = preview_height("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n");
-        assert!(table > 40.0 && table < touch * 4.0, "table of four rows: {table}");
+        assert!(
+            table > 40.0 && table < touch * 4.0,
+            "table of four rows: {table}"
+        );
         let lines = preview_height("one\n\ntwo\n\nthree\n\nfour\n");
-        assert!(lines > 40.0 && lines < touch * 4.0, "four paragraphs: {lines}");
+        assert!(
+            lines > 40.0 && lines < touch * 4.0,
+            "four paragraphs: {lines}"
+        );
     }
 
     #[test]
@@ -461,7 +460,6 @@ mod tests {
         assert!(!is_web_link("file:///etc/hosts"));
         assert!(!is_web_link("other.md"));
     }
-
 
     #[test]
     fn document_modes_keep_their_visual_order_at_both_widths() {

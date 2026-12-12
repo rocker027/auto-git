@@ -71,7 +71,7 @@ fn settings_remain_reachable_when_notes_and_manager_are_unavailable() {
     let ctx = egui::Context::default();
 
     click(&mut app, &ctx, "Harness 設定");
-    click(&mut app, &ctx, "套用設定");
+    click(&mut app, &ctx, "發布變更");
     let recovery = render(&mut app, &ctx, vec![]);
     assert!(recovery.contains_key("選擇設定資料夾…"));
     assert!(recovery.contains_key("重新連接"));
@@ -121,11 +121,26 @@ fn hub_navigation_preserves_the_note_and_external_edits_on_a_conflict() {
     click(&mut app, &ctx, "Harness 設定");
     assert!(matches!(app.page, Page::Notes));
     let conflict = render(&mut app, &ctx, vec![]);
-    assert!(conflict.contains_key("改用最新版本"));
+    assert!(conflict.contains_key("比較差異"));
+    assert!(conflict.contains_key("保留我的副本"));
     assert!(conflict.keys().any(|text| text.contains("LOCAL DRAFT")));
     assert_eq!(fs::read_to_string(&file).unwrap(), "External revision");
 
-    click(&mut app, &ctx, "改用最新版本");
+    click(&mut app, &ctx, "比較差異");
+    assert!(app.should_hold_exit());
+    click(&mut app, &ctx, "取消");
+    assert!(app.should_hold_exit());
+    click(&mut app, &ctx, "比較差異");
+    render(&mut app, &ctx, vec![]);
+    fs::write(&file, "Another revision").unwrap();
+    click(&mut app, &ctx, "捨棄編輯並使用外部版本");
+    assert!(
+        app.should_hold_exit(),
+        "stale confirmation must not discard the draft"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Another revision");
+    click(&mut app, &ctx, "比較差異");
+    click(&mut app, &ctx, "捨棄編輯並使用外部版本");
     assert!(!app.should_hold_exit());
     click(&mut app, &ctx, "Harness 設定");
     assert!(matches!(app.page, Page::Overview));
@@ -140,7 +155,11 @@ fn backup_uses_main_content_pane_hides_unrelated_note_and_restores_open_note_on_
     crate::theme::apply_style(&ctx);
 
     let temp = tempfile::tempdir().unwrap();
-    fs::write(temp.path().join("architecture.md"), "# 系統架構紀錄\n\n細節內容").unwrap();
+    fs::write(
+        temp.path().join("architecture.md"),
+        "# 系統架構紀錄\n\n細節內容",
+    )
+    .unwrap();
     let config = Arc::new(Mutex::new(AppConfig {
         folders: vec![temp.path().to_path_buf()],
         ..AppConfig::default()
@@ -233,7 +252,9 @@ fn accent_button_count(output: &egui::FullOutput) -> usize {
         .shapes
         .iter()
         .filter(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect) => rect.fill == crate::theme::ACCENT && rect.rect.height() >= 20.0,
+            egui::Shape::Rect(rect) => {
+                rect.fill == crate::theme::ACCENT && rect.rect.height() >= 20.0
+            }
             _ => false,
         })
         .count()
@@ -315,12 +336,17 @@ fn minimum_window_keeps_backup_cards_publish_controls_and_single_primary_action_
 
     app.page = Page::Publish;
     let publish_no_source = render_output(&mut app, &ctx, narrow);
-    for label in ["選擇設定資料夾…", "重新連接", "預覽變更", "發布紀錄與還原"] {
+    for label in ["選擇設定資料夾…", "重新連接", "預覽變更"] {
         assert!(
             visible_text_rect(&publish_no_source, narrow, label).is_some(),
             "expected {label} visible in publish-no-source at 740x500"
         );
     }
     assert_eq!(accent_button_count(&publish_no_source), 1);
+    app.page = Page::Versions;
+    let versions = render_output(&mut app, &ctx, narrow);
+    for label in ["發布紀錄與還原", "舊版本與空間清理"] {
+        assert!(visible_text_rect(&versions, narrow, label).is_some());
+    }
     app.finish_notes();
 }

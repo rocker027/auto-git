@@ -89,6 +89,75 @@ fn wait_for<T>(description: &str, mut condition: impl FnMut() -> Option<T>) -> T
 }
 
 #[test]
+fn new_note_shortcut_split_view_conflict_copy_and_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let config = Arc::new(Mutex::new(AppConfig {
+        folders: vec![root.clone()],
+        ..Default::default()
+    }));
+    let dirty = Arc::new(AtomicBool::new(false));
+    let scheduler = Scheduler::start(config.clone(), dirty.clone());
+    scheduler.set_paused(true);
+    let mut app = NoteSyncApp::embedded(config, dirty, scheduler);
+    let ctx = egui::Context::default();
+    let press = |app: &mut NoteSyncApp, label: &str| {
+        // The previous frame can have a different viewport or just have opened a modal.
+        frame(app, &ctx, vec![]);
+        let pos = wait_for(label, || text_position(&frame(app, &ctx, vec![]), label));
+        click(app, &ctx, pos);
+    };
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::N,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![egui::Event::Text("新筆記".into())]);
+    press(&mut app, "建立筆記");
+    let path = root.join("新筆記.md");
+    assert!(path.is_file());
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![egui::Event::Text("# Draft".into())]);
+    assert_eq!(app.editor.as_ref().unwrap().text, "# Draft");
+    press(&mut app, "並排");
+    let wide = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1240.0, 750.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.show_embedded(ctx),
+    );
+    assert!(text_position(&wide, "Draft").is_some());
+    assert!(text_position(&wide, "# Draft").is_some());
+    assert!(!app.editor.as_ref().unwrap().is_composing);
+    fs::write(&path, "External").unwrap();
+    assert!(!app.save_before_leaving());
+    press(&mut app, "保留我的副本");
+    let copy = app.editor.as_ref().unwrap().path.clone();
+    assert_ne!(copy, path, "{}", app.open_error);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "# Draft");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "External");
+    fs::remove_file(&copy).unwrap();
+    app.editor.as_mut().unwrap().text.push('!');
+    assert!(!app.save());
+    press(&mut app, "重新建立原檔…");
+    assert!(!copy.exists());
+    press(&mut app, "重新建立");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "# Draft!");
+    app.scheduler.stop();
+}
+
+#[test]
 fn embedded_markdown_review_shows_git_history_and_backs_up_while_away() {
     const OLD: &str = "# Original decision";
     const CURRENT: &str = "# Reviewed decision\n\n**Approved**";
@@ -123,7 +192,10 @@ fn embedded_markdown_review_shows_git_history_and_backs_up_while_away() {
     assert!(text_position(&preview, "Approved").is_some());
 
     click(&mut app, &ctx, text_position(&preview, "歷史").unwrap());
-    let history = frame(&mut app, &ctx, vec![]);
+    let history = wait_for("background history contents", || {
+        let history = frame(&mut app, &ctx, vec![]);
+        text_position(&history, OLD).map(|_| history)
+    });
     assert_eq!(app.mode, ViewMode::History);
     click(&mut app, &ctx, text_position(&history, OLD).unwrap());
     let after_typing = frame(&mut app, &ctx, vec![egui::Event::Text("X".into())]);
@@ -146,7 +218,10 @@ fn embedded_markdown_review_shows_git_history_and_backs_up_while_away() {
     assert_eq!(git(&repo, &["show", "HEAD:review.md"]), CURRENT);
     assert_eq!(git(&repo, &["show", "HEAD^:review.md"]), OLD);
     assert!(git(&repo, &["status", "--porcelain"]).is_empty());
-    let reopened = frame(&mut app, &ctx, vec![]);
+    let reopened = wait_for("refreshed version on return", || {
+        let view = frame(&mut app, &ctx, vec![]);
+        text_position(&view, CURRENT).map(|_| view)
+    });
     assert!(
         text_position(&reopened, CURRENT).is_some(),
         "returning to History should display the newly committed version"

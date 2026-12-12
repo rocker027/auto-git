@@ -38,6 +38,20 @@ pub fn recent_notes(
     ui: &mut Ui,
     library: &[crate::notes::FolderNotes],
     is_open: &mut bool,
+    row: impl FnMut(&mut Ui, &crate::notes::Note) -> bool,
+) -> Option<std::path::PathBuf> {
+    recent_rows(
+        ui,
+        crate::notes::recent_notes(library).into_iter(),
+        is_open,
+        row,
+    )
+}
+
+pub(crate) fn recent_rows<'a>(
+    ui: &mut Ui,
+    notes: impl ExactSizeIterator<Item = &'a crate::notes::Note>,
+    is_open: &mut bool,
     mut row: impl FnMut(&mut Ui, &crate::notes::Note) -> bool,
 ) -> Option<std::path::PathBuf> {
     let mut chosen = None;
@@ -46,8 +60,7 @@ pub fn recent_notes(
             *is_open = !*is_open;
         }
         if *is_open {
-            let notes = crate::notes::recent_notes(library);
-            if notes.is_empty() {
+            if notes.len() == 0 {
                 secondary_label(ui, "尚無筆記");
             }
             for note in notes {
@@ -67,7 +80,10 @@ pub fn secondary_color(ui: &Ui) -> Color32 {
 
 /// The one action the current screen is about, drawn in the accent color without border clutter.
 pub fn primary_button<'a>(text: &str, size: f32) -> egui::Button<'a> {
-    let label = egui::RichText::new(text).size(size).strong().color(theme::ON_ACCENT);
+    let label = egui::RichText::new(text)
+        .size(size)
+        .strong()
+        .color(theme::ON_ACCENT);
     egui::Button::new(label)
         .fill(theme::ACCENT)
         .stroke(Stroke::NONE)
@@ -111,8 +127,7 @@ pub fn add_ghost_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
 /// A secondary action as accent text without a resting box outline.
 pub fn quiet_button<'a>(ui: &Ui, text: &str) -> egui::Button<'a> {
     let label = egui::RichText::new(text).color(theme::of(ui).accent_text);
-    egui::Button::new(label)
-        .fill(Color32::TRANSPARENT)
+    egui::Button::new(label).fill(Color32::TRANSPARENT)
 }
 
 /// Folder title in the note list. Click to show or hide its notes.
@@ -120,21 +135,31 @@ pub fn folder_header(ui: &mut Ui, label: &str, is_open: bool) -> Response {
     let size = vec2(ui.available_width(), 28.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::CollapsingHeader, ui.is_enabled(), is_open, label)
+        WidgetInfo::selected(
+            WidgetType::CollapsingHeader,
+            ui.is_enabled(),
+            is_open,
+            label,
+        )
     });
     if !ui.is_rect_visible(rect) {
         return response;
     }
     if response.hovered() {
-        ui.painter().rect_filled(rect, ROW_RADIUS, theme::of(ui).hover);
+        ui.painter()
+            .rect_filled(rect, ROW_RADIUS, theme::of(ui).hover);
     }
     paint_focus_ring(ui, &response);
     let color = secondary_color(ui);
-    paint_chevron(ui, pos2(rect.left() + 11.0, rect.center().y), is_open, color);
+    paint_chevron(
+        ui,
+        pos2(rect.left() + 11.0, rect.center().y),
+        is_open,
+        color,
+    );
     let font = FontId::proportional(12.5);
-    let galley = ui.fonts(|fonts| {
-        fonts.layout_job(single_line(label, font, color, rect.width() - 32.0))
-    });
+    let galley =
+        ui.fonts(|fonts| fonts.layout_job(single_line(label, font, color, rect.width() - 32.0)));
     let pos = pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
     response
@@ -164,13 +189,33 @@ pub fn paint_chevron(ui: &Ui, center: egui::Pos2, is_open: bool, color: Color32)
 pub fn paint_focus_ring(ui: &Ui, response: &Response) {
     if response.has_focus() {
         let stroke = Stroke::new(FOCUS_RING, theme::of(ui).accent_text);
-        ui.painter()
-            .rect_stroke(response.rect.shrink(1.0), ROW_RADIUS, stroke, StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            response.rect.shrink(1.0),
+            ROW_RADIUS,
+            stroke,
+            StrokeKind::Inside,
+        );
     }
 }
 
 /// Two-line note row keeps titles and folder disambiguation crisp in narrow sidebars.
+pub fn note_row_height(ui: &Ui) -> f32 {
+    let body = TextStyle::Body.resolve(ui.style());
+    let small = TextStyle::Small.resolve(ui.style());
+    ui.fonts(|fonts| ROW_HEIGHT.max(fonts.row_height(&body) + fonts.row_height(&small) + 12.0))
+}
+
 pub fn note_row(ui: &mut Ui, title: &str, meta: &str, selected: bool) -> Response {
+    note_row_highlighted(ui, title, meta, selected, &[])
+}
+
+pub fn note_row_highlighted(
+    ui: &mut Ui,
+    title: &str,
+    meta: &str,
+    selected: bool,
+    words: &[String],
+) -> Response {
     let title_font = TextStyle::Body.resolve(ui.style());
     let meta_font = TextStyle::Small.resolve(ui.style());
     let (title_height, meta_height) =
@@ -191,26 +236,97 @@ pub fn note_row(ui: &mut Ui, title: &str, meta: &str, selected: bool) -> Respons
     }
     paint_note_row_surface(ui, rect, &response, selected);
     let colors = theme::of(ui);
-    let left_inset = if selected { ROW_PADDING + 3.0 } else { ROW_PADDING };
+    let left_inset = if selected {
+        ROW_PADDING + 3.0
+    } else {
+        ROW_PADDING
+    };
     let width = rect.width() - left_inset - ROW_PADDING;
     let (title_galley, meta_galley) = ui.fonts(|fonts| {
         (
-            fonts.layout_job(single_line(title, title_font, colors.text, width)),
-            fonts.layout_job(single_line(meta, meta_font, colors.secondary, width)),
+            fonts.layout_job(highlighted_line(
+                title,
+                title_font,
+                colors.text,
+                colors.accent_text,
+                width,
+                words,
+            )),
+            fonts.layout_job(highlighted_line(
+                meta,
+                meta_font,
+                colors.secondary,
+                colors.accent_text,
+                width,
+                words,
+            )),
         )
     });
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let title_pos = pos2(rect.left() + left_inset, rect.center().y - text_height / 2.0);
+    let title_pos = pos2(
+        rect.left() + left_inset,
+        rect.center().y - text_height / 2.0,
+    );
     let meta_pos = title_pos + vec2(0.0, title_height + 2.0);
     painter.galley(title_pos, title_galley, colors.text);
     painter.galley(meta_pos, meta_galley, colors.secondary);
     response
 }
 
+fn highlighted_line(
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    accent: egui::Color32,
+    width: f32,
+    words: &[String],
+) -> egui::text::LayoutJob {
+    let mut job = single_line(text, font, color, width);
+    if words.is_empty() {
+        return job;
+    }
+    let lower = text.to_lowercase();
+    let ranges: Vec<_> = words
+        .iter()
+        .filter(|w| !w.is_empty())
+        .flat_map(|word| {
+            lower
+                .match_indices(word)
+                .map(|(at, value)| at..at + value.len())
+        })
+        .collect();
+    let format = job
+        .sections
+        .first()
+        .map(|s| s.format.clone())
+        .unwrap_or_default();
+    job.sections.clear();
+    let mut offset = 0;
+    for (at, ch) in text.char_indices() {
+        let len = ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        let mut format = format.clone();
+        if ranges
+            .iter()
+            .any(|r| r.start < offset + len && r.end > offset)
+        {
+            format.color = accent;
+            format.background = accent.gamma_multiply(0.12);
+        }
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: at..at + ch.len_utf8(),
+            format,
+        });
+        offset += len;
+    }
+    job
+}
+
 fn paint_note_row_surface(ui: &Ui, rect: egui::Rect, response: &Response, selected: bool) {
     let colors = theme::of(ui);
     if selected {
-        ui.painter().rect_filled(rect, ROW_RADIUS, colors.text_selection);
+        ui.painter()
+            .rect_filled(rect, ROW_RADIUS, colors.text_selection);
         let indicator_x = rect.left() + 3.5;
         ui.painter().line_segment(
             [
@@ -236,6 +352,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyword_highlighting_preserves_unicode_byte_boundaries() {
+        let job = highlighted_line(
+            "İ雞蛋 NEEDLE",
+            egui::FontId::proportional(14.0),
+            egui::Color32::WHITE,
+            egui::Color32::YELLOW,
+            120.0,
+            &["雞蛋".into(), "needle".into()],
+        );
+        for section in &job.sections {
+            assert!(job.text.is_char_boundary(section.byte_range.start));
+            assert!(job.text.is_char_boundary(section.byte_range.end));
+        }
+        let marked: String = job
+            .sections
+            .iter()
+            .filter(|s| s.format.color == egui::Color32::YELLOW)
+            .map(|s| &job.text[s.byte_range.clone()])
+            .collect();
+        assert_eq!(marked, "雞蛋NEEDLE");
+    }
+
+    #[test]
     fn a_narrow_note_row_keeps_both_lines_inside_its_bounds() {
         let ctx = egui::Context::default();
         theme::apply_style(&ctx);
@@ -243,7 +382,10 @@ mod tests {
         let meta = "release/review/engineering-notes/for-the-workspace · yesterday";
         let mut row = egui::Rect::NOTHING;
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(140.0, 180.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(140.0, 180.0),
+            )),
             ..Default::default()
         };
         let output = ctx.run(input, |ctx| {
@@ -257,7 +399,10 @@ mod tests {
                 .iter()
                 .find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text() == label => {
-                        assert!(text.galley.elided, "expected {label} to be shortened in {row:?}");
+                        assert!(
+                            text.galley.elided,
+                            "expected {label} to be shortened in {row:?}"
+                        );
                         Some(text.visual_bounding_rect())
                     }
                     _ => None,
@@ -327,7 +472,6 @@ mod tests {
         let (rows, chosen, open, _) = frame(click());
         assert_eq!((rows, chosen, open), (1, Some(note), true));
     }
-
 
     #[test]
     fn add_folder_shows_a_ring_with_keyboard_focus() {

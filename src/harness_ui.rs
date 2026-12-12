@@ -12,7 +12,8 @@ mod views;
 
 use crate::harness_prefs;
 use crate::harness_runtime::{
-    next_release_version, Identity, LabelBump, Plan, Publication, RetentionPlan, Runtime, Scope, VersionStep,
+    next_release_version, Identity, LabelBump, Plan, Publication, RetentionPlan, Runtime, Scope,
+    VersionStep,
 };
 use crate::harness_source::{Document, DocumentKind, SkillRouting, Source};
 use anyhow::{Context, Result};
@@ -28,11 +29,15 @@ enum Page {
     Overview,
     Editor,
     Publish,
+    Versions,
 }
 
 impl Page {
     fn is_settings(self) -> bool {
-        matches!(self, Self::Overview | Self::Editor | Self::Publish)
+        matches!(
+            self,
+            Self::Overview | Self::Editor | Self::Publish | Self::Versions
+        )
     }
 }
 
@@ -83,7 +88,10 @@ enum Outcome {
     },
     Preview(Plan),
     Retention(RetentionPlan),
-    Pruned(u64),
+    Pruned {
+        bytes: u64,
+        refreshed: Result<RetentionPlan>,
+    },
     /// The release label was committed, so the operator must confirm a new preview.
     VersionBumped {
         plan: Result<Plan>,
@@ -134,6 +142,7 @@ pub struct HarnessApp {
     scope: Scope,
     plan: Option<Plan>,
     retention: Option<RetentionPlan>,
+    retention_keep: u32,
     receipt: String,
     receipt_scope: Scope,
     notice: Option<Notice>,
@@ -188,6 +197,7 @@ impl HarnessApp {
             scope: Scope::Instructions,
             plan: None,
             retention: None,
+            retention_keep: 3,
             receipt: String::new(),
             receipt_scope: Scope::Instructions,
             notice: None,
@@ -343,7 +353,22 @@ impl HarnessApp {
             }
             Outcome::Saved { documents, notice } => self.saved(documents, notice),
             Outcome::Retention(plan) => self.retention = Some(plan),
-            Outcome::Pruned(bytes) => self.set_notice(format!("已清理 {:.1} MB 的舊版本。", bytes as f64 / 1e6), false),
+            Outcome::Pruned { bytes, refreshed } => {
+                let message = format!("已清理 {:.1} MB 的舊版本。", bytes as f64 / 1e6);
+                match refreshed {
+                    Ok(plan) => {
+                        self.retention = Some(plan);
+                        self.set_notice(message, false);
+                    }
+                    Err(err) => {
+                        self.retention = None;
+                        self.set_notice(
+                            format!("{message} 無法更新清單，請重新查詢。\n{err:#}"),
+                            true,
+                        );
+                    }
+                }
+            }
             Outcome::Preview(plan) => self.plan = Some(plan),
             Outcome::VersionBumped { plan, note } => self.version_bumped(plan, note),
             Outcome::Published {
@@ -580,13 +605,15 @@ impl HarnessApp {
                 .context("請重新開啟來源目錄，再預覽發布")
                 .and_then(|()| next_release_version(&runtime, &source));
             let (result, note) = match step {
-                Ok(VersionStep::Bump(bump)) => match commit_label(&runtime, &source, &plan, &bump) {
-                    Ok(note) => {
-                        let plan = checked_preview(&source, |root| runtime.plan(root, scope));
-                        return Ok(Outcome::VersionBumped { plan, note });
+                Ok(VersionStep::Bump(bump)) => {
+                    match commit_label(&runtime, &source, &plan, &bump) {
+                        Ok(note) => {
+                            let plan = checked_preview(&source, |root| runtime.plan(root, scope));
+                            return Ok(Outcome::VersionBumped { plan, note });
+                        }
+                        Err(err) => (Err(err), String::new()),
                     }
-                    Err(err) => (Err(err), String::new()),
-                },
+                }
                 Ok(VersionStep::Unchanged(note)) => (runtime.publish(&plan), note),
                 Err(err) => (Err(err), String::new()),
             };
@@ -650,9 +677,17 @@ fn checked_preview<T>(source: &Source, build: impl FnOnce(&Path) -> Result<T>) -
 
 /// A new label changes the release hash, so only a fresh preview may be applied
 /// afterwards. Commit it only while the previewed plan is still current.
-fn commit_label(runtime: &Runtime, source: &Source, plan: &Plan, bump: &LabelBump) -> Result<String> {
+fn commit_label(
+    runtime: &Runtime,
+    source: &Source,
+    plan: &Plan,
+    bump: &LabelBump,
+) -> Result<String> {
     let fresh = checked_preview(source, |root| runtime.plan(root, plan.scope))?;
-    anyhow::ensure!(fresh.hash == plan.hash, "預覽已過期，未更新版號，請重新預覽。");
+    anyhow::ensure!(
+        fresh.hash == plan.hash,
+        "預覽已過期，未更新版號，請重新預覽。"
+    );
     bump.commit(source)
 }
 

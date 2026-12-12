@@ -150,7 +150,11 @@ impl NoteSyncApp {
         let label = "加入 AI SDLC Hub 備份";
         let response = if primary {
             ui.add(egui::Label::new(path.display().to_string()).wrap());
-            crate::widgets::add_primary_button(ui, true, crate::widgets::primary_button(label, 14.0))
+            crate::widgets::add_primary_button(
+                ui,
+                true,
+                crate::widgets::primary_button(label, 14.0),
+            )
         } else {
             ui.button(label).on_hover_text(path.display().to_string())
         };
@@ -159,7 +163,6 @@ impl NoteSyncApp {
         }
         true
     }
-
 }
 
 #[cfg(test)]
@@ -375,6 +378,7 @@ mod tests {
         };
 
         use crate::app_ui::hub_tests::{click, frame, text_position};
+        use std::time::{Duration, Instant};
         let home = PathBuf::from(home);
         assert!(AppConfig::config_path().unwrap().starts_with(&home));
         let mut original = AppConfig::default();
@@ -399,7 +403,11 @@ mod tests {
         if original.folders.is_empty() {
             assert!(text_position(&first, "加入筆記資料夾").is_some());
             assert!(text_position(&first, "選擇其他資料夾…").is_some());
-            assert!(text_position(&first, "可閱讀資料夾內的 Markdown 筆記。自動備份會把檔案變更存成這台 Mac 上的 Git 版本。").is_some());
+            assert!(text_position(
+                &first,
+                "可閱讀資料夾內的 Markdown 筆記。自動備份會把檔案變更存成這台 Mac 上的 Git 版本。"
+            )
+            .is_some());
         } else {
             click(&mut app, &ctx, text_position(&first, "備份").unwrap());
             first = frame(&mut app, &ctx, vec![]);
@@ -408,22 +416,76 @@ mod tests {
         assert_eq!(AppConfig::load().unwrap().folders, original.folders);
 
         let label = "加入 AI SDLC Hub 備份";
+        let wait_for_confirmation = |app: &mut NoteSyncApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let output = frame(app, &ctx, vec![]);
+                if let Some(position) = text_position(&output, "確認加入備份") {
+                    return position;
+                }
+                assert!(Instant::now() < deadline, "folder preview timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
         let config_path = AppConfig::config_path().unwrap();
         let saved = config_path.with_extension("original");
         std::fs::rename(&config_path, &saved).unwrap();
         std::fs::create_dir(&config_path).unwrap();
         click(&mut app, &ctx, text_position(&first, label).unwrap());
+        assert_eq!(config.lock().unwrap().folders, original.folders);
+        let confirm = wait_for_confirmation(&mut app);
+        click(&mut app, &ctx, confirm);
         assert!(!app.folder_error.is_empty());
         assert_eq!(config.lock().unwrap().folders, original.folders);
         std::fs::remove_dir(&config_path).unwrap();
         std::fs::rename(&saved, &config_path).unwrap();
 
-        let retry = frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, text_position(&retry, label).unwrap());
+        let confirm = wait_for_confirmation(&mut app);
+        click(&mut app, &ctx, confirm);
         original.add_folder(hub);
         assert_eq!(config.lock().unwrap().folders, original.folders);
         assert_eq!(AppConfig::load().unwrap().folders, original.folders);
+        assert!(
+            config.lock().unwrap().notes_only.is_empty(),
+            "Hub defaults to whole-repository backup"
+        );
         assert!(text_position(&frame(&mut app, &ctx, vec![]), label).is_none());
+        let ordinary = home.join("ordinary-notes");
+        std::fs::create_dir(&ordinary).unwrap();
+        app.preview_folder(ordinary.clone());
+        let _ = wait_for_confirmation(&mut app);
+        let output = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_position(&output, "取消").unwrap());
+        assert!(app.folder_plan.is_none());
+        assert_eq!(config.lock().unwrap().folders, original.folders);
+        app.preview_folder(ordinary.clone());
+        let confirm = wait_for_confirmation(&mut app);
+        click(&mut app, &ctx, confirm);
+        let current = config.lock().unwrap().clone();
+        let ordinary = ordinary.canonicalize().unwrap();
+        assert!(current.folders.contains(&ordinary));
+        assert_eq!(current.notes_only, vec![ordinary.clone()]);
+        app.preview_folder(ordinary.clone());
+        assert!(app.folder_plan.is_none(), "duplicate must not change scope");
+        assert_eq!(config.lock().unwrap().notes_only, current.notes_only);
+        let note = ordinary.join("pinned.md");
+        std::fs::write(&note, "Pinned text").unwrap();
+        app.switch_tab(crate::tab_bar::Tab::Notes);
+        app.open(&note, crate::editor_view::ViewMode::Preview);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_position(&output, "釘選").unwrap());
+        let persisted = AppConfig::load().unwrap();
+        assert_eq!(persisted.pinned, vec![note.clone()]);
+        assert_eq!(persisted.notes_only, vec![ordinary]);
+        app.editor = None;
+        let output = frame(&mut app, &ctx, vec![]);
+        let pinned = text_position(&output, "釘選筆記").unwrap();
+        click(&mut app, &ctx, pinned);
+        assert_eq!(app.editor.as_ref().unwrap().path, note);
+        let output = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_position(&output, "取消釘選").unwrap());
+        assert!(AppConfig::load().unwrap().pinned.is_empty());
         app.scheduler.stop();
     }
 }

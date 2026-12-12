@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const MAX_NOTES_PER_FOLDER: usize = 5000;
+pub const MAX_NOTES_PER_FOLDER: usize = 5000;
 const MAX_INDEXED_BYTES: usize = 256 * 1024;
 const SKIPPED_DIRS: &[&str] = &["node_modules", "target"];
 
@@ -21,6 +21,31 @@ pub struct Note {
     pub created: Option<SystemTime>,
     /// Lower-cased file text used for search.
     haystack: Arc<str>,
+    pub index_warning: Option<String>,
+    indexed_bytes: usize,
+    fingerprint: Option<FileFingerprint>,
+}
+
+/// Include ctime and file identity: a replacement may preserve both length and mtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileFingerprint(u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn fingerprint(metadata: &fs::Metadata) -> Option<FileFingerprint> {
+    use std::os::unix::fs::MetadataExt;
+    Some(FileFingerprint(
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ))
+}
+#[cfg(not(unix))]
+fn fingerprint(_: &fs::Metadata) -> Option<FileFingerprint> {
+    None
 }
 
 impl Note {
@@ -33,9 +58,16 @@ impl Note {
 /// Latest notes across watched folders; overlapping roots do not duplicate a file.
 pub fn recent_notes(library: &[FolderNotes]) -> Vec<&Note> {
     let mut seen = HashSet::new();
-    let mut notes: Vec<_> = library.iter().flat_map(|group| &group.notes)
-        .filter(|note| seen.insert(&note.path)).collect();
-    notes.sort_by(|a, b| b.updated_at().cmp(&a.updated_at()).then(a.path.cmp(&b.path)));
+    let mut notes: Vec<_> = library
+        .iter()
+        .flat_map(|group| &group.notes)
+        .filter(|note| seen.insert(&note.path))
+        .collect();
+    notes.sort_by(|a, b| {
+        b.updated_at()
+            .cmp(&a.updated_at())
+            .then(a.path.cmp(&b.path))
+    });
     notes.truncate(30);
     notes
 }
@@ -45,32 +77,53 @@ pub struct FolderNotes {
     pub folder: PathBuf,
     pub exists: bool,
     pub notes: Vec<Note>,
+    pub scan_errors: Vec<String>,
 }
 
 pub fn scan(folders: &[PathBuf]) -> Vec<FolderNotes> {
     scan_reusing(folders, &[])
 }
 
-/// Read fresh contents on every scan, sharing unchanged search text with the visible list.
-/// Metadata alone cannot detect every edit (for example, same-size writes with restored mtime).
+/// Reuse complete entries with an unchanged file identity and change timestamp.
 pub fn scan_reusing(folders: &[PathBuf], previous: &[FolderNotes]) -> Vec<FolderNotes> {
-    let previous: HashMap<&Path, &Arc<str>> = previous.iter()
+    scan_reusing_with_limit(folders, previous, MAX_INDEXED_BYTES)
+}
+
+/// Expanded scans stay bounded to 16 MiB per note.
+pub fn scan_reusing_with_limit(
+    folders: &[PathBuf],
+    previous: &[FolderNotes],
+    limit: usize,
+) -> Vec<FolderNotes> {
+    let limit = limit.min(16 * 1024 * 1024);
+    let previous: HashMap<&Path, &Note> = previous
+        .iter()
         .flat_map(|group| &group.notes)
-        .map(|note| (note.path.as_path(), &note.haystack))
+        .map(|note| (note.path.as_path(), note))
         .collect();
+    let mut budget = 128 * 1024 * 1024;
     let mut library: Vec<_> = folders
         .iter()
         .map(|folder| {
             let mut notes = Vec::new();
             let exists = folder.is_dir();
+            let mut scan_errors = Vec::new();
             if exists {
-                walk(folder, &mut notes, &previous);
+                walk(
+                    folder,
+                    &mut notes,
+                    &previous,
+                    limit,
+                    &mut budget,
+                    &mut scan_errors,
+                );
             }
             notes.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.title.cmp(&b.title)));
             FolderNotes {
                 folder: folder.clone(),
                 exists,
                 notes,
+                scan_errors,
             }
         })
         .collect();
@@ -85,13 +138,16 @@ fn label_note_folders(library: &mut [FolderNotes]) {
     let mut first_path_by_stem = HashMap::new();
     let mut show_extensions = HashSet::new();
     for note in library.iter().flat_map(|group| &group.notes) {
-        let first = first_path_by_stem.entry(note.path.with_extension("")).or_insert(&note.path);
+        let first = first_path_by_stem
+            .entry(note.path.with_extension(""))
+            .or_insert(&note.path);
         if *first != &note.path {
             show_extensions.insert((*first).clone());
             show_extensions.insert(note.path.clone());
         }
         let parent = note.path.parent().unwrap_or(Path::new(""));
-        let (prefix, differs) = prefixes.entry(note.title.clone())
+        let (prefix, differs) = prefixes
+            .entry(note.title.clone())
             .or_insert_with(|| (parent.to_path_buf(), false));
         if parent != *prefix {
             *differs = true;
@@ -122,11 +178,29 @@ fn label_note_folders(library: &mut [FolderNotes]) {
     }
 }
 
-fn walk(dir: &Path, notes: &mut Vec<Note>, previous: &HashMap<&Path, &Arc<str>>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn walk(
+    dir: &Path,
+    notes: &mut Vec<Note>,
+    previous: &HashMap<&Path, &Note>,
+    limit: usize,
+    budget: &mut usize,
+    errors: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            errors.push(format!("{}：{err}", dir.display()));
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                errors.push(format!("{}：{err}", dir.display()));
+                continue;
+            }
+        };
         if notes.len() >= MAX_NOTES_PER_FOLDER {
             return;
         }
@@ -135,16 +209,38 @@ fn walk(dir: &Path, notes: &mut Vec<Note>, previous: &HashMap<&Path, &Arc<str>>)
         if name.starts_with('.') {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) => {
+                errors.push(format!("{}：{err}", path.display()));
+                continue;
+            }
         };
         if kind.is_dir() {
             if !SKIPPED_DIRS.contains(&name.as_str()) {
-                walk(&path, notes, previous);
+                walk(&path, notes, previous, limit, budget, errors);
             }
         } else if kind.is_file() && is_markdown(&path) {
-            let old_text = previous.get(path.as_path()).copied();
-            notes.push(read_note(path, old_text));
+            let old = previous.get(path.as_path()).copied();
+            let allowed = limit.min(*budget);
+            let unchanged = old.filter(|old| {
+                old.index_warning.is_none()
+                    && old.indexed_bytes <= allowed
+                    && old.fingerprint.is_some()
+                    && fs::metadata(&path).ok().as_ref().and_then(fingerprint) == old.fingerprint
+            });
+            let note = if let Some(old) = unchanged {
+                // Labels depend on other files and have to be recomputed after each scan.
+                Note {
+                    title: note_title(&path),
+                    folder_label: String::new(),
+                    ..old.clone()
+                }
+            } else {
+                read_note_with_limit(path, old.map(|n| &n.haystack), allowed)
+            };
+            *budget = budget.saturating_sub(note.indexed_bytes);
+            notes.push(note);
         }
     }
 }
@@ -156,16 +252,33 @@ fn is_markdown(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn read_note(path: PathBuf, previous: Option<&Arc<str>>) -> Note {
+    read_note_with_limit(path, previous, MAX_INDEXED_BYTES)
+}
+
+fn read_note_with_limit(path: PathBuf, previous: Option<&Arc<str>>, limit: usize) -> Note {
     let metadata = fs::metadata(&path).ok();
     let modified = metadata.as_ref().and_then(|m| m.modified().ok());
     let created = metadata.as_ref().and_then(|m| m.created().ok());
     // Bound the read itself, not only the retained prefix of a potentially huge file.
     let mut text = Vec::new();
-    if fs::File::open(&path)
-        .and_then(|file| file.take(MAX_INDEXED_BYTES as u64).read_to_end(&mut text)).is_err() {
-        text.clear();
-    }
+    let result =
+        fs::File::open(&path).and_then(|file| file.take(limit as u64).read_to_end(&mut text));
+    let index_warning = match result {
+        Err(err) => {
+            text.clear();
+            Some(format!("無法索引內容：{err}"))
+        }
+        Ok(_) if metadata.as_ref().is_some_and(|m| m.len() > limit as u64) => {
+            Some(format!("僅搜尋前 {} KiB，後續內容未索引", limit / 1024))
+        }
+        Ok(_) if std::str::from_utf8(&text).is_err() => {
+            Some("內容含無效文字編碼，搜尋可能不完整".into())
+        }
+        _ => None,
+    };
+    let indexed_bytes = text.len();
     let title = note_title(&path);
     let haystack = format!("{}\n{}", path.display(), String::from_utf8_lossy(&text)).to_lowercase();
     let haystack = match previous {
@@ -179,7 +292,30 @@ fn read_note(path: PathBuf, previous: Option<&Arc<str>>) -> Note {
         modified,
         created,
         haystack,
+        index_warning,
+        indexed_bytes,
+        fingerprint: metadata.as_ref().and_then(fingerprint),
     }
+}
+
+/// A bounded excerpt around the first matching word, in the normalized index.
+pub fn snippet(note: &Note, words: &[String]) -> String {
+    let body = note.haystack.split_once('\n').map_or("", |(_, body)| body);
+    let hit = words
+        .iter()
+        .filter_map(|word| body.find(word))
+        .min()
+        .unwrap_or(0);
+    let mut start = hit.saturating_sub(72);
+    while !body.is_char_boundary(start) {
+        start += 1;
+    }
+    let excerpt: String = body[start..]
+        .chars()
+        .take(110)
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    format!("{}{}", if start > 0 { "…" } else { "" }, excerpt)
 }
 
 /// File name without the Markdown extension.
@@ -198,51 +334,117 @@ pub fn note_title(path: &Path) -> String {
 
 /// Lower-cased words of a search query.
 pub fn search_words(query: &str) -> Vec<String> {
-    query.to_lowercase().split_whitespace().map(str::to_string).collect()
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Every word must appear in the path or the text.
 pub fn matches(note: &Note, words: &[String]) -> bool {
-    words.iter().all(|word| note.haystack.contains(word.as_str()))
+    words
+        .iter()
+        .all(|word| note.haystack.contains(word.as_str()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
     use std::time::{Duration, UNIX_EPOCH};
+    use tempfile::tempdir;
+
+    #[test]
+    fn expanded_scan_finds_text_after_the_default_prefix() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("large.md");
+        fs::write(
+            &path,
+            format!("{}needle雞蛋", "a".repeat(MAX_INDEXED_BYTES)),
+        )
+        .unwrap();
+        let roots = [dir.path().to_path_buf()];
+        let partial = scan(&roots);
+        assert!(!matches(&partial[0].notes[0], &search_words("needle雞蛋")));
+        assert!(partial[0].notes[0].index_warning.is_some());
+        let full = scan_reusing_with_limit(&roots, &partial, 16 * 1024 * 1024);
+        assert!(matches(&full[0].notes[0], &search_words("needle雞蛋")));
+        assert!(full[0].notes[0].index_warning.is_none());
+        assert!(snippet(&full[0].notes[0], &search_words("needle")).contains("needle"));
+        let partial_again = scan_reusing(&roots, &full);
+        assert!(!matches(
+            &partial_again[0].notes[0],
+            &search_words("needle")
+        ));
+    }
+
+    #[test]
+    fn bad_encoding_is_disclosed_and_snippets_stay_bounded() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        fs::write(&path, [255, 254]).unwrap();
+        let first = scan(&[dir.path().to_path_buf()]);
+        assert!(first[0].notes[0].index_warning.is_some());
+        fs::write(&path, format!("{}終點", "雞".repeat(2000))).unwrap();
+        let second = scan(&[dir.path().to_path_buf()]);
+        let snippet = snippet(&second[0].notes[0], &search_words("終點"));
+        assert!(snippet.contains("終點"));
+        assert!(snippet.chars().count() <= 111);
+    }
 
     fn sample(path: &str, created: Option<u64>, modified: Option<u64>) -> Note {
         let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
         Note {
-            path: PathBuf::from(path), title: note_title(Path::new(path)), folder_label: String::new(),
-            created: created.map(at), modified: modified.map(at), haystack: Arc::from(""),
+            path: PathBuf::from(path),
+            title: note_title(Path::new(path)),
+            folder_label: String::new(),
+            created: created.map(at),
+            modified: modified.map(at),
+            haystack: Arc::from(""),
+            index_warning: None,
+            indexed_bytes: 0,
+            fingerprint: None,
         }
     }
 
     #[test]
     fn recent_notes_merge_roots_deduplicate_and_limit_to_thirty() {
-        let mut library: Vec<_> = ["a", "b"].into_iter().enumerate().map(|(root, name)| {
-            FolderNotes {
-                folder: PathBuf::from(name), exists: true,
-                notes: (0..20).map(|i| sample(
-                    &format!("{name}/{i}.md"), None, Some((i * 2 + root) as u64),
-                )).collect(),
-            }
-        }).collect();
+        let mut library: Vec<_> = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(root, name)| FolderNotes {
+                folder: PathBuf::from(name),
+                exists: true,
+                scan_errors: Vec::new(),
+                notes: (0..20)
+                    .map(|i| sample(&format!("{name}/{i}.md"), None, Some((i * 2 + root) as u64)))
+                    .collect(),
+            })
+            .collect();
         library.push(library[1].clone());
         let recent = recent_notes(&library);
         assert_eq!(recent.len(), 30);
         assert_eq!(recent.first().unwrap().path, Path::new("b/19.md"));
         assert_eq!(recent.last().unwrap().path, Path::new("a/5.md"));
-        assert_eq!(recent.iter().map(|note| &note.path).collect::<HashSet<_>>().len(), 30);
-        assert!(recent.windows(2).all(|pair| pair[0].updated_at() > pair[1].updated_at()));
+        assert_eq!(
+            recent
+                .iter()
+                .map(|note| &note.path)
+                .collect::<HashSet<_>>()
+                .len(),
+            30
+        );
+        assert!(recent
+            .windows(2)
+            .all(|pair| pair[0].updated_at() > pair[1].updated_at()));
     }
 
     #[test]
     fn recent_order_uses_newer_creation_or_modification_with_stable_ties() {
         let mut group = FolderNotes {
-            folder: PathBuf::from("notes"), exists: true,
+            folder: PathBuf::from("notes"),
+            exists: true,
+            scan_errors: Vec::new(),
             notes: vec![
                 sample("unknown.md", None, None),
                 sample("edited.md", Some(1), Some(50)),
@@ -251,9 +453,14 @@ mod tests {
                 sample("a.md", Some(30), None),
             ],
         };
-        let paths: Vec<_> = recent_notes(std::slice::from_ref(&group)).iter()
-            .map(|note| note.path.to_string_lossy().into_owned()).collect();
-        assert_eq!(paths, ["copy.md", "edited.md", "a.md", "b.md", "unknown.md"]);
+        let paths: Vec<_> = recent_notes(std::slice::from_ref(&group))
+            .iter()
+            .map(|note| note.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            ["copy.md", "edited.md", "a.md", "b.md", "unknown.md"]
+        );
         group.notes[1].modified = Some(UNIX_EPOCH + Duration::from_secs(70));
         assert_eq!(recent_notes(&[group])[0].path, Path::new("edited.md"));
         assert!(recent_notes(&[]).is_empty());
@@ -266,13 +473,20 @@ mod tests {
         fs::write(&path, "first note").unwrap();
         fs::write(dir.path().join("other.md"), "second note").unwrap();
         let later = SystemTime::now() + Duration::from_secs(60);
-        fs::File::options().write(true).open(&path).unwrap()
-            .set_times(fs::FileTimes::new().set_modified(later)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(later))
+            .unwrap();
         let library = scan(&[dir.path().to_path_buf()]);
         let recent = recent_notes(&library);
         assert_eq!(recent[0].path, path);
         assert_eq!(recent[0].modified, Some(later));
-        assert_eq!(recent[0].created, fs::metadata(&path).unwrap().created().ok());
+        assert_eq!(
+            recent[0].created,
+            fs::metadata(&path).unwrap().created().ok()
+        );
     }
 
     #[test]
@@ -306,7 +520,10 @@ mod tests {
         let library = scan(&[root.to_owned()]);
         let notes = &library[0].notes;
         assert_eq!(notes.len(), 2);
-        let matching: Vec<_> = notes.iter().filter(|n| matches(n, &search_words("SECOND PLAN"))).collect();
+        let matching: Vec<_> = notes
+            .iter()
+            .filter(|n| matches(n, &search_words("SECOND PLAN")))
+            .collect();
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].folder_label, "second/reviews");
         assert_eq!(matching[0].path, root.join("second/reviews/plan.md"));
@@ -325,7 +542,14 @@ mod tests {
         fs::write(separate.join("plan.md"), "").unwrap();
         let library = scan(&[dir.path().to_path_buf(), shared.clone()]);
         let recent = recent_notes(&library);
-        let title_at = |path: PathBuf| recent.iter().find(|note| note.path == path).unwrap().title.as_str();
+        let title_at = |path: PathBuf| {
+            recent
+                .iter()
+                .find(|note| note.path == path)
+                .unwrap()
+                .title
+                .as_str()
+        };
         assert_eq!(title_at(shared.join("plan.md")), "plan.md");
         assert_eq!(title_at(shared.join("plan.markdown")), "plan.markdown");
         assert_eq!(title_at(shared.join("readme.md")), "readme");
@@ -348,16 +572,29 @@ mod tests {
         let first = scan(&roots);
         let cloned = first.clone();
         let second = scan_reusing(&roots, &cloned);
-        assert!(Arc::ptr_eq(&first[0].notes[0].haystack, &second[0].notes[0].haystack));
+        assert!(Arc::ptr_eq(
+            &first[0].notes[0].haystack,
+            &second[0].notes[0].haystack
+        ));
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, "Rice 雞蛋").unwrap();
-        fs::File::options().write(true).open(&path).unwrap()
-            .set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
         let third = scan_reusing(&roots, &second);
-        assert!(!Arc::ptr_eq(&second[0].notes[0].haystack, &third[0].notes[0].haystack));
+        assert!(!Arc::ptr_eq(
+            &second[0].notes[0].haystack,
+            &third[0].notes[0].haystack
+        ));
         assert!(matches(&third[0].notes[0], &search_words("rice 雞蛋")));
         assert!(!matches(&third[0].notes[0], &search_words("milk")));
-        assert!(matches(&first[0].notes[0], &search_words("milk")), "visible snapshot is immutable");
+        assert!(
+            matches(&first[0].notes[0], &search_words("milk")),
+            "visible snapshot is immutable"
+        );
         fs::remove_file(&path).unwrap();
         assert!(scan_reusing(&roots, &third)[0].notes.is_empty());
         assert!(scan_reusing(&[], &third).is_empty());

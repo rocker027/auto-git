@@ -22,13 +22,37 @@ impl NoteSyncApp {
         }
         let report = self.scheduler.last_report()?;
         let (folder, cause) = first_problem_cause(&report)?;
-        folder.is_dir().then_some(Problem { folder, cause })
+        (folder.is_dir() && self.folders().contains(&folder)).then_some(Problem {
+            folder,
+            cause,
+            started_at: report.started_at,
+        })
     }
 
-    fn start_ai_analysis(&mut self) {
-        let Some(problem) = self.ai_problem() else {
-            return;
+    fn problem_is_current(&self, problem: &Problem) -> bool {
+        if self.scheduler.backup_blocker().is_some()
+            || !problem.folder.is_dir()
+            || !self.folders().contains(&problem.folder)
+        {
+            return false;
+        }
+        let Some(mut report) = self.scheduler.last_report() else {
+            return false;
         };
+        if report.started_at != problem.started_at {
+            return false;
+        }
+        report
+            .folders
+            .retain(|(folder, _)| folder == &problem.folder);
+        report
+            .pushes
+            .retain(|(folder, _)| folder == &problem.folder);
+        first_problem_cause(&report)
+            .is_some_and(|(folder, cause)| folder == problem.folder && cause == problem.cause)
+    }
+
+    fn start_ai_analysis(&mut self, problem: Problem) {
         let git = self.config.lock().unwrap().git_path.clone();
         let home = directories::BaseDirs::new()
             .map(|dirs| dirs.home_dir().to_path_buf())
@@ -37,68 +61,111 @@ impl NoteSyncApp {
             .start(git, problem, crate::tool_path::command_path(&home));
     }
 
-    /// Under the sidebar's problem banner; the answer opens in the backup tab.
     pub(super) fn show_ai_shortcut(&mut self, ui: &mut egui::Ui) {
-        if self.ai_problem().is_none() {
+        let Some(problem) = self.ai_problem() else {
             return;
-        }
-        if self.ai.is_busy() {
-            ui.add_enabled(false, egui::Button::new(BUSY_LABEL).frame(false));
-            return;
-        }
-        let accent = theme::of(ui).accent_text;
-        let has_answer = self.ai.outcome.is_some();
+        };
+        let has_answer =
+            self.ai.asked_about.as_ref() == Some(&problem) && self.ai.outcome.is_some();
         let label = if has_answer { VIEW_LABEL } else { ASK_LABEL };
-        if widgets::add_ghost_button(ui, label, accent)
-            .on_hover_text(ASK_HINT)
-            .clicked()
-        {
+        if widgets::add_ghost_button(ui, label, theme::of(ui).accent_text).clicked() {
             if !has_answer {
-                self.start_ai_analysis();
+                self.ai.consent = Some(problem);
             }
             self.request_tab(Tab::Backup);
         }
     }
 
-    /// Below the backup status: the ask button and the last answer.
+    pub(super) fn show_folder_ai(
+        &mut self,
+        ui: &mut egui::Ui,
+        folder: &std::path::Path,
+        cause: &str,
+        started_at: std::time::SystemTime,
+    ) {
+        let problem = Problem {
+            folder: folder.to_path_buf(),
+            cause: cause.into(),
+            started_at,
+        };
+        if self.problem_is_current(&problem)
+            && ui
+                .add_enabled(!self.ai.is_busy(), egui::Button::new(ASK_LABEL))
+                .clicked()
+        {
+            self.ai.consent = Some(problem);
+        }
+    }
+
     pub(super) fn show_ai_panel(&mut self, ui: &mut egui::Ui) {
-        let problem = self.ai_problem();
-        if self.ai.asked_about != problem.as_ref().map(|p| p.folder.clone()) {
+        if self
+            .ai
+            .asked_about
+            .as_ref()
+            .is_some_and(|p| !self.problem_is_current(p))
+        {
             self.ai.forget();
         }
-        let can_ask = problem.is_some() && !self.ai.is_busy();
-        if !can_ask && !self.ai.is_busy() && self.ai.outcome.is_none() {
-            return;
+        if self
+            .ai
+            .consent
+            .as_ref()
+            .is_some_and(|p| !self.problem_is_current(p))
+        {
+            self.ai.consent = None;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().interact_size.y = 26.0;
-            let label = if self.ai.outcome.is_some() {
-                ASK_AGAIN_LABEL
-            } else {
-                ASK_LABEL
-            };
-            if ui
-                .add_enabled(can_ask, egui::Button::new(label))
-                .on_hover_text(ASK_HINT)
-                .clicked()
-            {
-                self.start_ai_analysis();
+        let problem = self.ai.asked_about.clone().or_else(|| self.ai_problem());
+        if let Some(problem) = problem {
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.ai.outcome.is_some() {
+                    ASK_AGAIN_LABEL
+                } else {
+                    ASK_LABEL
+                };
+                if ui
+                    .add_enabled(!self.ai.is_busy(), egui::Button::new(label))
+                    .clicked()
+                {
+                    self.ai.consent = Some(problem.clone());
+                }
+                if self.ai.is_busy() {
+                    ui.spinner();
+                    widgets::secondary_label(ui, BUSY_LABEL);
+                }
+            });
+        }
+        if let Some(problem) = self.ai.consent.clone() {
+            let response = egui::Modal::new(egui::Id::new("ai-consent")).show(ui.ctx(), |ui| {
+                ui.set_max_width(470.0);
+                ui.heading("將診斷資訊交給 AI 分析？");
+                ui.label(problem.folder.display().to_string());
+                ui.label(ASK_HINT);
+                ui.label("傳送內容包含資料夾路徑、錯誤訊息、分支與遠端資訊、提交訊息及檔名。");
+                ui.horizontal(|ui| {
+                    if ui.button("同意並分析").clicked() {
+                        Some(true)
+                    } else if ui.button("取消").clicked() {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            });
+            if response.inner == Some(true) && self.problem_is_current(&problem) {
+                self.ai.consent = None;
+                self.start_ai_analysis(problem);
+            } else if response.inner == Some(false) || response.should_close() {
+                self.ai.consent = None;
             }
-            if self.ai.is_busy() {
-                ui.spinner();
-                widgets::secondary_label(ui, BUSY_LABEL);
-            } else {
-                let caption = RichText::new("AI 只提供建議，不會改動資料夾。").small();
-                ui.label(caption.color(widgets::secondary_color(ui)));
-            }
-        });
+        }
+        if let Some(problem) = &self.ai.asked_about {
+            ui.label(format!("分析資料夾　{}", problem.folder.display()));
+        }
         match &self.ai.outcome {
             Some(Ok(answer)) => show_answer(ui, answer, &mut self.markdown_cache),
             Some(Err(reason)) => {
-                ui.add(
-                    egui::Label::new(RichText::new(reason).color(ui.visuals().error_fg_color))
-                        .wrap(),
-                );
+                ui.colored_label(ui.visuals().error_fg_color, reason);
             }
             None => {}
         }
@@ -218,6 +285,53 @@ mod tests {
         let _ = app.switch_tab(Tab::Backup);
         let backup_frame = frame(&mut app);
         assert!(crate::app_ui::hub_tests::text_position(&backup_frame, ASK_LABEL).is_some());
+        let mut changed = problem.clone();
+        changed.cause.push_str(" different");
+        assert!(!app.problem_is_current(&changed));
+        changed = problem.clone();
+        changed.started_at += Duration::from_secs(1);
+        assert!(!app.problem_is_current(&changed));
+        assert!(app.problem_is_current(&problem));
+
+        app.ai.asked_about = Some(changed.clone());
+        app.ai.outcome = Some(Ok(Answer {
+            agent: "Claude",
+            text: "stale".into(),
+        }));
+        let _ = frame(&mut app);
+        assert!(app.ai.outcome.is_none());
+
+        app.ai.consent = Some(problem.clone());
+        let _ = frame(&mut app);
+        let dialog = frame(&mut app);
+        assert!(
+            crate::app_ui::hub_tests::text_position(&dialog, "將診斷資訊交給 AI 分析？").is_some()
+        );
+        assert!(!app.ai.is_busy() && app.ai.asked_about.is_none());
+        let cancel = crate::app_ui::hub_tests::text_position(&dialog, "取消").unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: cancel,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(cancel),
+                    button(true),
+                    button(false),
+                ],
+                ..Default::default()
+            },
+            |ctx| app.show_in_host(ctx),
+        );
+        assert!(app.ai.consent.is_none());
+        assert!(!app.ai.is_busy() && app.ai.asked_about.is_none());
+        app.ai.consent = Some(changed);
+        let _ = frame(&mut app);
+        assert!(app.ai.consent.is_none());
         app.finish_embedded();
     }
 
@@ -243,12 +357,9 @@ mod tests {
         let problem = Problem {
             folder: notes,
             cause,
+            started_at: std::time::SystemTime::now(),
         };
-        assist.start(
-            "git".into(),
-            problem,
-            crate::tool_path::command_path(&home),
-        );
+        assist.start("git".into(), problem, crate::tool_path::command_path(&home));
         while assist.is_busy() {
             std::thread::sleep(Duration::from_millis(200));
             assist.poll();

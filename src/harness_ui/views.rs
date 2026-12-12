@@ -142,9 +142,18 @@ impl HarnessApp {
 
     fn show_top_bar(&self, ctx: &egui::Context, current: Page, selected: &mut Page) {
         let colors = theme::palette(ctx.style().visuals.dark_mode);
-        let bar_margin = Margin { left: 14, right: 14, top: 6, bottom: 6 };
+        let bar_margin = Margin {
+            left: 14,
+            right: 14,
+            top: 6,
+            bottom: 6,
+        };
         egui::TopBottomPanel::top("workspace-tabs")
-            .frame(egui::Frame::new().fill(colors.background).inner_margin(bar_margin))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.background)
+                    .inner_margin(bar_margin),
+            )
             .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -167,9 +176,18 @@ impl HarnessApp {
 
     fn show_settings_panel(&mut self, ctx: &egui::Context, selected: &mut Page) {
         let colors = theme::palette(ctx.style().visuals.dark_mode);
-        let panel_margin = Margin { left: 20, right: 20, top: 10, bottom: 10 };
+        let panel_margin = Margin {
+            left: 20,
+            right: 20,
+            top: 10,
+            bottom: 10,
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(colors.background).inner_margin(panel_margin))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.background)
+                    .inner_margin(panel_margin),
+            )
             .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .id_salt(("workspace-page", self.page as u8))
@@ -178,9 +196,10 @@ impl HarnessApp {
                         theme::centered_column(ui, SETTINGS_MAX_WIDTH, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             let sections = [
-                                (Page::Overview, "目前版本"),
-                                (Page::Editor, "編輯設定"),
-                                (Page::Publish, "套用設定"),
+                                (Page::Overview, "部署概覽"),
+                                (Page::Editor, "指令與技能"),
+                                (Page::Publish, "發布變更"),
+                                (Page::Versions, "版本管理"),
                             ];
                             underline_tabs(ui, selected, &sections);
                             ui.add_space(2.0);
@@ -188,6 +207,7 @@ impl HarnessApp {
                                 Page::Overview => self.overview(ui),
                                 Page::Editor => self.editor(ui),
                                 Page::Publish => self.publication(ui),
+                                Page::Versions => self.version_management(ui),
                                 Page::Notes | Page::Backup => unreachable!(),
                             }
                         });
@@ -200,9 +220,18 @@ impl HarnessApp {
             return;
         }
         let colors = theme::palette(ctx.style().visuals.dark_mode);
-        let margin = Margin { left: 16, right: 16, top: 6, bottom: 10 };
+        let margin = Margin {
+            left: 16,
+            right: 16,
+            top: 6,
+            bottom: 10,
+        };
         egui::TopBottomPanel::bottom("workspace-status")
-            .frame(egui::Frame::new().fill(colors.background).inner_margin(margin))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.background)
+                    .inner_margin(margin),
+            )
             .show_separator_line(true)
             .show(ctx, |ui| {
                 if let Some(job) = &self.job {
@@ -223,7 +252,10 @@ impl HarnessApp {
         ui.horizontal(|ui| {
             ui.heading("本機部署版本");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.busy(), Button::new("重新整理")).clicked() {
+                if ui
+                    .add_enabled(!self.busy(), Button::new("重新整理"))
+                    .clicked()
+                {
                     self.reload_deployment(ui.ctx());
                 }
             });
@@ -267,7 +299,12 @@ impl HarnessApp {
         let colors = theme::of(ui);
         ui.columns(3, |cols| {
             for (cell, title) in cols.iter_mut().zip(["CLI", "指令版本", "技能版本"]) {
-                cell.label(RichText::new(title).small().strong().color(colors.secondary));
+                cell.label(
+                    RichText::new(title)
+                        .small()
+                        .strong()
+                        .color(colors.secondary),
+                );
             }
         });
         ui.separator();
@@ -364,9 +401,15 @@ impl HarnessApp {
     }
 
     fn show_draft_header(&mut self, ui: &mut Ui) {
-        let Some(draft) = self.draft.as_ref() else { return };
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
         ui.separator();
-        ui.label(RichText::new(draft.doc.relative.display().to_string()).strong().monospace());
+        ui.label(
+            RichText::new(draft.doc.relative.display().to_string())
+                .strong()
+                .monospace(),
+        );
         let help = match draft.doc.kind {
             DocumentKind::Profile => "可調整各角色的 instructions 清單，路徑從來源目錄起算。",
             DocumentKind::Instruction => "編輯共用或角色指令。",
@@ -536,8 +579,11 @@ impl HarnessApp {
         if self.plan.is_some() {
             self.show_plan_card(ui);
         }
+    }
+
+    fn version_management(&mut self, ui: &mut Ui) {
+        ui.heading("版本管理");
         theme::compact_card(ui).inner_margin(10).show(ui, |ui| {
-            ui.set_width(ui.available_width());
             self.rollback_controls(ui);
             self.release_cleanup(ui);
         });
@@ -553,7 +599,11 @@ impl HarnessApp {
             egui::CollapsingHeader::new(format!("設定來源　{name}"))
                 .id_salt(("publication-source", root))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(root.display().to_string()).monospace().small());
+                    ui.label(
+                        RichText::new(root.display().to_string())
+                            .monospace()
+                            .small(),
+                    );
                 });
         }
         if self.runtime.is_none() && !self.busy() {
@@ -593,7 +643,11 @@ impl HarnessApp {
             Scope::Skills => "依技能的角色設定同步到對應 CLI。",
             Scope::Configuration => "套用四個 CLI 的完整設定，包含 MCP、指令與技能。",
         };
-        let preview_label = if self.plan.is_some() { "更新預覽" } else { "預覽變更" };
+        let preview_label = if self.plan.is_some() {
+            "更新預覽"
+        } else {
+            "預覽變更"
+        };
         let ready = self.deployment_ready();
         ui.horizontal_wrapped(|ui| {
             let preview = if ready && !self.plan.as_ref().is_some_and(|p| p.can_apply) {
@@ -656,28 +710,76 @@ impl HarnessApp {
     fn release_cleanup(&mut self, ui: &mut Ui) {
         egui::CollapsingHeader::new("舊版本與空間清理").show(ui, |ui| {
             let ready = self.runtime.is_some() && !self.busy();
+            let previous = self.retention_keep;
+            ui.add_enabled_ui(ready, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("額外保留最近版本");
+                    for count in [0, 1, 3, 5] {
+                        ui.selectable_value(&mut self.retention_keep, count, count.to_string());
+                    }
+                });
+            });
+            if previous != self.retention_keep {
+                self.retention = None;
+            }
+            secondary_label(
+                ui,
+                "使用中的版本與可辨識的引用會自動保留。數量是額外保留的最近版本。",
+            );
             if ui.add_enabled(ready, Button::new("查詢本機版本")).clicked() {
                 if let Some(runtime) = self.runtime.clone() {
                     self.retention = None;
+                    let keep = self.retention_keep;
                     self.submit(ui.ctx(), "正在查詢本機版本", move || {
-                        Ok(Outcome::Retention(runtime.retention_plan()?))
+                        Ok(Outcome::Retention(runtime.retention_plan_with_keep(keep)?))
                     });
                 }
             }
             let Some(plan) = &self.retention else { return };
             for (label, entries) in [("保留", &plan.retained), ("可清理", &plan.candidates)] {
                 for entry in entries {
-                    ui.label(format!("{label}　{:.12}　{:.1} MB", entry.hash, entry.bytes as f64 / 1e6))
-                        .on_hover_text(&entry.hash);
+                    let version = entry.label.as_deref().unwrap_or("版本名稱未知");
+                    let age = entry
+                        .created
+                        .and_then(|time| time.elapsed().ok())
+                        .map(|d| format!("本機建立於{}", crate::status::time_ago(d)))
+                        .or_else(|| {
+                            entry
+                                .modified
+                                .and_then(|time| time.elapsed().ok())
+                                .map(|d| format!("更新於{}", crate::status::time_ago(d)))
+                        })
+                        .unwrap_or_else(|| "建立時間未知".into());
+                    ui.label(format!(
+                        "{label}　{version}　{:.12}　{:.1} MB　{age}",
+                        entry.hash,
+                        entry.bytes as f64 / 1e6
+                    ))
+                    .on_hover_text(format!(
+                        "{}\n{}",
+                        entry.hash,
+                        entry.reasons.join("\n")
+                    ));
                 }
             }
+            secondary_label(
+                ui,
+                "管理工具未提供逐筆收據影響清單。永久刪除後，依賴這些版本的收據可能無法還原。",
+            );
             if !plan.unknown_references.is_empty() {
-                ui.colored_label(ui.visuals().warn_fg_color, "有版本引用無法確認，已暫停清理。")
-                    .on_hover_text(plan.unknown_references.join("\n"));
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "有版本引用無法確認，已暫停清理。",
+                )
+                .on_hover_text(plan.unknown_references.join("\n"));
             } else if plan.candidates.is_empty() {
                 ui.label("目前沒有可清理的版本。");
             } else {
-                let label = format!("清理 {} 個版本（{:.1} MB）…", plan.candidates.len(), plan.eligible_bytes as f64 / 1e6);
+                let label = format!(
+                    "清理 {} 個版本（{:.1} MB）…",
+                    plan.candidates.len(),
+                    plan.eligible_bytes as f64 / 1e6
+                );
                 if ui.add_enabled(ready, Button::new(label)).clicked() {
                     self.confirm = Some(Confirmation::Prune);
                 }
@@ -723,7 +825,10 @@ impl HarnessApp {
             }
             let path = PathBuf::from(&self.receipt);
             let ready = self.runtime.is_some() && !self.should_hold_window() && path.is_absolute();
-            if ui.add_enabled(ready, Button::new("還原這次變更…")).clicked() {
+            if ui
+                .add_enabled(ready, Button::new("還原這次變更…"))
+                .clicked()
+            {
                 self.confirm = Some(Confirmation::Rollback(self.receipt_scope, path));
             }
         });
@@ -737,7 +842,11 @@ impl HarnessApp {
                 Confirmation::Prune => {
                     ui.heading("永久刪除這些舊版本？");
                     if let Some(plan) = &self.retention {
-                        ui.label(format!("共 {} 個版本，預計釋放 {:.1} MB。依賴這些版本的收據可能無法還原。", plan.candidates.len(), plan.eligible_bytes as f64 / 1e6));
+                        ui.label(format!(
+                            "共 {} 個版本，預計釋放 {:.1} MB。依賴這些版本的收據可能無法還原。",
+                            plan.candidates.len(),
+                            plan.eligible_bytes as f64 / 1e6
+                        ));
                     }
                     "永久刪除"
                 }
@@ -770,8 +879,17 @@ impl HarnessApp {
         if response.inner == Some(true) {
             match self.confirm.take() {
                 Some(Confirmation::Prune) => {
-                    if let (Some(runtime), Some(plan)) = (self.runtime.clone(), self.retention.take()) {
-                        self.submit(ctx, "正在清理舊版本", move || Ok(Outcome::Pruned(runtime.prune(plan)?)));
+                    if let (Some(runtime), Some(plan)) =
+                        (self.runtime.clone(), self.retention.take())
+                    {
+                        self.submit(ctx, "正在清理舊版本", move || {
+                            let keep = plan.keep;
+                            let bytes = runtime.prune(plan)?;
+                            Ok(Outcome::Pruned {
+                                bytes,
+                                refreshed: runtime.retention_plan_with_keep(keep),
+                            })
+                        });
                     }
                 }
                 Some(Confirmation::Discard) => self.discard_draft(),
@@ -785,7 +903,11 @@ impl HarnessApp {
 }
 
 fn show_workspace_switcher(ui: &mut Ui, current: Page, settings_page: Page, selected: &mut Page) {
-    let settings_target = if current.is_settings() { current } else { settings_page };
+    let settings_target = if current.is_settings() {
+        current
+    } else {
+        settings_page
+    };
     let mut pick = current;
     let options = [
         (Page::Notes, "筆記", "⌘1"),
