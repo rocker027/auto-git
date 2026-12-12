@@ -1,7 +1,9 @@
 //! Desktop adapter for the installed harness manager. The editable source is a CLI
 //! argument and never supplies the Python program that executes a transaction.
 mod discovery;
+pub(crate) mod inspect;
 mod preview;
+mod receipts;
 mod release_version;
 mod retention;
 pub(crate) use retention::RetentionPlan;
@@ -63,13 +65,17 @@ pub struct Plan {
 
 impl Plan {
     pub(crate) fn tool_names(&self) -> String {
-        self.clis.iter().map(|cli| match cli.as_str() {
-            "claude" => "Claude Code",
-            "codex" => "Codex",
-            "cursor" => "Cursor",
-            "antigravity" => "Antigravity",
-            other => other,
-        }).collect::<Vec<_>>().join("、")
+        self.clis
+            .iter()
+            .map(|cli| match cli.as_str() {
+                "claude" => "Claude Code",
+                "codex" => "Codex",
+                "cursor" => "Cursor",
+                "antigravity" => "Antigravity",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join("、")
     }
 }
 

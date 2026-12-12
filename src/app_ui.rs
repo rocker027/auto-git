@@ -26,14 +26,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod ai_panel;
 mod backup_tab;
+mod commands;
 mod document;
 mod embedded;
 mod folder_plan;
 #[cfg(test)]
 mod hub_tests;
+mod navigation;
+mod push_review;
+mod recovery;
 mod sidebar;
+mod tasks;
+mod watcher;
 
-const RESCAN_EVERY: Duration = Duration::from_secs(10);
+const RESCAN_EVERY: Duration = Duration::from_secs(120);
 const SEARCH_ID: &str = "note-search";
 /// Insets for the sidebar controls and list.
 const SIDEBAR_MARGIN: egui::Margin = egui::Margin {
@@ -59,17 +65,31 @@ enum Choice {
     Cancel,
 }
 
+struct ScanResult {
+    library: Vec<FolderNotes>,
+    tasks: Vec<tasks::Task>,
+}
+
 pub struct NoteSyncApp {
     config: Arc<Mutex<AppConfig>>,
     scheduler: Scheduler,
     dirty_editor: Arc<AtomicBool>,
     library: Vec<FolderNotes>,
-    scan: Option<Receiver<Vec<FolderNotes>>>,
+    scan: Option<Receiver<ScanResult>>,
+    task_index: Vec<tasks::Task>,
     rescan_queued: bool,
     last_scan: Instant,
     query: String,
     search_cache: sidebar::SearchCache,
     full_index: bool,
+    push_review: Option<push_review::Review>,
+    push_enable: Option<push_review::Enable>,
+    recovery: Option<recovery::Recovery>,
+    board: Option<tasks::Board>,
+    commands: commands::Commands,
+    navigation: navigation::Navigation,
+    page_size: usize,
+    watcher: watcher::LibraryWatcher,
     document: document::DocumentTools,
     folder_plan: Option<folder_plan::FolderPlan>,
     extra: ExtraSearch,
@@ -91,8 +111,8 @@ pub struct NoteSyncApp {
     was_editing: bool,
     deferred_ime: Vec<egui::Event>,
     history: HistoryPanel,
-    /// Last time a note was written, so the status line can say a backup is still due.
-    last_saved_at: Option<SystemTime>,
+    /// A local pass for B cannot clear a save waiting for a pass for A.
+    last_saved: std::collections::HashMap<PathBuf, SystemTime>,
     markdown_cache: egui_commonmark::CommonMarkCache,
     /// The editor text was just (re)loaded; old undo steps must not come back.
     clear_undo: bool,
@@ -135,11 +155,20 @@ impl NoteSyncApp {
             dirty_editor,
             library: Vec::new(),
             scan: None,
+            task_index: Vec::new(),
             rescan_queued: false,
             last_scan: Instant::now(),
             query: String::new(),
             search_cache: Default::default(),
             full_index: false,
+            push_review: None,
+            push_enable: None,
+            recovery: None,
+            board: None,
+            commands: Default::default(),
+            navigation: Default::default(),
+            page_size: notes::MAX_NOTES_PER_FOLDER,
+            watcher: Default::default(),
             document: Default::default(),
             folder_plan: None,
             extra: ExtraSearch::default(),
@@ -158,7 +187,7 @@ impl NoteSyncApp {
             was_editing: true,
             deferred_ime: Vec::new(),
             history: HistoryPanel::default(),
-            last_saved_at: None,
+            last_saved: Default::default(),
             markdown_cache: egui_commonmark::CommonMarkCache::default(),
             menus,
             hub_folder: None,
@@ -184,6 +213,8 @@ impl NoteSyncApp {
             return;
         }
         let folders = self.folders();
+        self.watcher.set_roots(&folders);
+        let page = self.page_size;
         let previous = self.library.clone();
         let (sender, receiver) = mpsc::channel();
         let limit = if self.full_index {
@@ -192,7 +223,9 @@ impl NoteSyncApp {
             256 * 1024
         };
         std::thread::spawn(move || {
-            let _ = sender.send(notes::scan_reusing_with_limit(&folders, &previous, limit));
+            let library = notes::scan_page(&folders, &previous, limit, page, 128 * 1024 * 1024);
+            let tasks = tasks::tasks(&library);
+            let _ = sender.send(ScanResult { library, tasks });
         });
         self.scan = Some(receiver);
         self.last_scan = Instant::now();
@@ -201,8 +234,9 @@ impl NoteSyncApp {
     fn poll_library(&mut self) {
         if let Some(receiver) = &self.scan {
             match receiver.try_recv() {
-                Ok(library) => {
-                    self.library = library;
+                Ok(scan) => {
+                    self.library = scan.library;
+                    self.task_index = scan.tasks;
                     self.search_cache.clear();
                     self.scan = None;
                     self.last_scan = Instant::now();
@@ -211,7 +245,14 @@ impl NoteSyncApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.scan.is_none() && (self.rescan_queued || self.last_scan.elapsed() > RESCAN_EVERY) {
+        let interval = if self.watcher.fallback {
+            Duration::from_secs(10)
+        } else {
+            RESCAN_EVERY
+        };
+        if self.scan.is_none()
+            && (self.rescan_queued || self.watcher.due() || self.last_scan.elapsed() > interval)
+        {
             self.rescan_queued = false;
             self.rescan();
         }
@@ -266,8 +307,11 @@ impl NoteSyncApp {
             .scheduler
             .config_for_update(&config)
             .and_then(|mut updated| {
+                let original = updated.clone();
                 change(&mut updated)?;
-                updated.save()?;
+                if self.scheduler.uses_profile() {
+                    updated.save_if_current(&original)?;
+                }
                 Ok(updated)
             });
         match saved {
@@ -295,11 +339,13 @@ impl NoteSyncApp {
     }
 
     fn request_open_in_mode(&mut self, path: PathBuf, mode: ViewMode) {
-        if self.menus.is_none() && self.editor.as_ref().is_some_and(|note| note.is_composing) {
+        if self.editor.as_ref().is_some_and(|note| note.is_composing) {
+            self.navigation.cancel();
             return;
         }
         let same = self.editor.as_ref().is_some_and(|e| e.path == path);
         if same {
+            self.navigation.cancel();
             return;
         }
         if self.save_before_leaving() {
@@ -329,13 +375,25 @@ impl NoteSyncApp {
     fn after_save(&mut self) {
         self.collect_recovery_notice();
         self.document.invalidate();
-        self.last_saved_at = Some(SystemTime::now());
+        if let Some(note) = &self.editor {
+            for root in self
+                .folders()
+                .into_iter()
+                .filter(|root| note.path.starts_with(root))
+            {
+                self.last_saved.insert(root, SystemTime::now());
+            }
+        }
         self.rescan();
     }
 
     fn open(&mut self, path: &Path, mode: ViewMode) {
         match OpenNote::load(path) {
             Ok(note) => {
+                self.navigation.opened(
+                    path,
+                    self.editor.as_ref().map(|e| (e.path.as_path(), self.mode)),
+                );
                 self.document.reset_note();
                 self.history.forget();
                 self.mode = mode;
@@ -343,8 +401,12 @@ impl NoteSyncApp {
                 self.deferred_ime.clear();
                 self.open_error.clear();
                 self.clear_undo = true;
+                self.was_editing = false;
             }
-            Err(err) => self.open_error = format!("打不開「{}」：{err}", notes::note_title(path)),
+            Err(err) => {
+                self.navigation.cancel();
+                self.open_error = format!("打不開「{}」：{err}", notes::note_title(path));
+            }
         }
     }
 
@@ -370,6 +432,7 @@ impl NoteSyncApp {
             }
         };
         if !go_on {
+            self.navigation.cancel();
             return;
         }
         match pending {
@@ -422,11 +485,7 @@ impl NoteSyncApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.document.modal_open()
-            || self.folder_plan.is_some()
-            || self.pending.is_some()
-            || self.ai.consent.is_some()
-        {
+        if self.command_keys(ctx) {
             return;
         }
         let command = egui::Modifiers::COMMAND;
@@ -481,7 +540,11 @@ impl NoteSyncApp {
         if !self.open_error.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &self.open_error);
         }
-        self.document_actions(ui);
+        self.navigation_strip(ui);
+        ui.horizontal_wrapped(|ui| {
+            self.document_menu(ui);
+            self.document_actions(ui);
+        });
         let clear_undo = std::mem::take(&mut self.clear_undo);
         let Some(editor) = self.editor.as_mut() else {
             show_empty_note_sheet(ui);
@@ -504,7 +567,11 @@ impl NoteSyncApp {
         match self.mode {
             ViewMode::Preview => {
                 editor.is_composing = false;
-                let links = show_preview(ui, &editor.text, &mut self.markdown_cache);
+                let links = ui
+                    .push_id(&editor.path, |ui| {
+                        show_preview(ui, &editor.text, &mut self.markdown_cache)
+                    })
+                    .inner;
                 linked = links
                     .iter()
                     .find_map(|url| resolve_note_link(&editor.path, url));
@@ -529,8 +596,11 @@ impl NoteSyncApp {
                     } else {
                         show_text_editor(&mut columns[0], editor, editor_id);
                     }
-                    let links =
-                        show_preview(&mut columns[1], &editor.text, &mut self.markdown_cache);
+                    let links = columns[1]
+                        .push_id(&editor.path, |ui| {
+                            show_preview(ui, &editor.text, &mut self.markdown_cache)
+                        })
+                        .inner;
                     linked = links
                         .iter()
                         .find_map(|url| resolve_note_link(&editor.path, url));
@@ -713,8 +783,14 @@ impl NoteSyncApp {
             self.document.invalidate();
             self.clear_undo = true;
         }
+        self.scheduler.dirty_path(
+            self.editor
+                .as_ref()
+                .filter(|_| self.has_unsaved_note())
+                .map(|e| e.path.clone()),
+        );
         self.dirty_editor
-            .store(self.has_unsaved_note(), Ordering::Relaxed);
+            .store(self.has_unsaved_note(), Ordering::Release);
     }
 
     fn collect_recovery_notice(&mut self) {
@@ -841,10 +917,21 @@ impl NoteSyncApp {
         if self.pending.is_none() {
             self.show_document_dialog(ctx);
             self.show_folder_plan(ctx);
+            self.show_review(ctx);
+            self.show_enable(ctx);
+            self.show_recovery(ctx);
+            self.show_tasks(ctx);
+            self.show_commands(ctx);
         }
         self.autosave();
+        self.scheduler.dirty_path(
+            self.editor
+                .as_ref()
+                .filter(|_| self.has_unsaved_note())
+                .map(|e| e.path.clone()),
+        );
         self.dirty_editor
-            .store(self.has_unsaved_note(), Ordering::Relaxed);
+            .store(self.has_unsaved_note(), Ordering::Release);
 
         let waiting = self.scan.is_some()
             || self.folder_plan.is_some()
@@ -863,6 +950,7 @@ impl NoteSyncApp {
 
 impl eframe::App for NoteSyncApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.hotkey(ctx);
         if let Some(menus) = &mut self.menus {
             menus
                 .backup_status

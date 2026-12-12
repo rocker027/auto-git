@@ -200,9 +200,14 @@ pub fn paint_focus_ring(ui: &Ui, response: &Response) {
 
 /// Two-line note row keeps titles and folder disambiguation crisp in narrow sidebars.
 pub fn note_row_height(ui: &Ui) -> f32 {
-    let body = TextStyle::Body.resolve(ui.style());
-    let small = TextStyle::Small.resolve(ui.style());
-    ui.fonts(|fonts| ROW_HEIGHT.max(fonts.row_height(&body) + fonts.row_height(&small) + 12.0))
+    note_row_size(ui, false).y
+}
+
+pub(crate) fn note_row_size(ui: &Ui, with_excerpt: bool) -> egui::Vec2 {
+    let lines = if with_excerpt { 2.0 } else { 1.0 };
+    let text = ui.text_style_height(&TextStyle::Body)
+        + lines * (ui.text_style_height(&TextStyle::Small) + 2.0);
+    vec2(ui.available_width(), ROW_HEIGHT.max(text + 10.0))
 }
 
 pub fn note_row(ui: &mut Ui, title: &str, meta: &str, selected: bool) -> Response {
@@ -216,15 +221,29 @@ pub fn note_row_highlighted(
     selected: bool,
     words: &[String],
 ) -> Response {
+    note_row_with_excerpt(ui, title, meta, None, selected, words)
+}
+
+pub(crate) fn note_row_with_excerpt(
+    ui: &mut Ui,
+    title: &str,
+    meta: &str,
+    excerpt: Option<&str>,
+    selected: bool,
+    words: &[String],
+) -> Response {
     let title_font = TextStyle::Body.resolve(ui.style());
     let meta_font = TextStyle::Small.resolve(ui.style());
     let (title_height, meta_height) =
         ui.fonts(|fonts| (fonts.row_height(&title_font), fonts.row_height(&meta_font)));
-    let text_height = title_height + meta_height + 2.0;
-    let size = vec2(ui.available_width(), ROW_HEIGHT.max(text_height + 10.0));
+    let lines = if excerpt.is_some() { 2.0 } else { 1.0 };
+    let text_height = title_height + lines * (meta_height + 2.0);
+    let size = note_row_size(ui, excerpt.is_some());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
-        let name = if meta.is_empty() {
+        let name = if let Some(hit) = excerpt {
+            format!("{title}，{meta}，{hit}")
+        } else if meta.is_empty() {
             title.to_owned()
         } else {
             format!("{title}，{meta}")
@@ -241,36 +260,47 @@ pub fn note_row_highlighted(
     } else {
         ROW_PADDING
     };
-    let width = rect.width() - left_inset - ROW_PADDING;
-    let (title_galley, meta_galley) = ui.fonts(|fonts| {
-        (
-            fonts.layout_job(highlighted_line(
-                title,
-                title_font,
-                colors.text,
-                colors.accent_text,
-                width,
-                words,
-            )),
-            fonts.layout_job(highlighted_line(
-                meta,
-                meta_font,
-                colors.secondary,
-                colors.accent_text,
-                width,
-                words,
-            )),
-        )
-    });
+    let width = (rect.width() - left_inset - ROW_PADDING).max(0.0);
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let title_pos = pos2(
         rect.left() + left_inset,
         rect.center().y - text_height / 2.0,
     );
     let meta_pos = title_pos + vec2(0.0, title_height + 2.0);
-    painter.galley(title_pos, title_galley, colors.text);
-    painter.galley(meta_pos, meta_galley, colors.secondary);
+    let paint = |pos, text: &str, font: FontId, color| {
+        let job = highlighted_line(text, font, color, colors.accent_text, width, words);
+        painter.galley(pos, ui.fonts(|fonts| fonts.layout_job(job)), color);
+    };
+    paint(title_pos, title, title_font, colors.text);
+    if let Some(hit) = excerpt {
+        let folder = compact_source(ui, meta, &meta_font, width);
+        paint(meta_pos, &folder, meta_font.clone(), colors.secondary);
+        paint(
+            meta_pos + vec2(0.0, meta_height + 2.0),
+            hit,
+            meta_font,
+            colors.text,
+        );
+    } else {
+        paint(meta_pos, meta, meta_font, colors.secondary);
+    }
     response
+}
+
+// The scanner has already removed common directories. Keep the distinctive
+// end of a long project name instead of showing just its shared date prefix.
+fn compact_source(ui: &Ui, label: &str, font: &FontId, width: f32) -> String {
+    let project = label.split('/').next().unwrap_or(label);
+    ui.fonts(|fonts| {
+        let mut used = 0.0;
+        for (pos, ch) in project.char_indices().rev() {
+            used += fonts.glyph_width(font, ch);
+            if used + fonts.glyph_width(font, '…') > width {
+                return format!("…{}", &project[pos + ch.len_utf8()..]);
+            }
+        }
+        label.to_owned()
+    })
 }
 
 fn highlighted_line(

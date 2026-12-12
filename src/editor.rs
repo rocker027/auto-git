@@ -333,10 +333,12 @@ impl OpenNote {
 }
 
 fn read_regular(path: &Path) -> io::Result<String> {
-    if !fs::symlink_metadata(path)?.file_type().is_file() {
-        return Err(io::Error::other("檔案已被替換或不是一般檔案"));
-    }
-    fs::read_to_string(path)
+    use std::io::Read;
+    let absolute = std::path::absolute(path)?;
+    let mut file = crate::safe_files::regular(&absolute).map_err(io::Error::other)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 #[cfg(test)]

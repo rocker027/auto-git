@@ -22,10 +22,11 @@ impl NoteSyncApp {
         }
         let report = self.scheduler.last_report()?;
         let (folder, cause) = first_problem_cause(&report)?;
+        let started_at = report.checked(&folder);
         (folder.is_dir() && self.folders().contains(&folder)).then_some(Problem {
             folder,
             cause,
-            started_at: report.started_at,
+            started_at,
         })
     }
 
@@ -39,7 +40,7 @@ impl NoteSyncApp {
         let Some(mut report) = self.scheduler.last_report() else {
             return false;
         };
-        if report.started_at != problem.started_at {
+        if report.checked(&problem.folder) != problem.started_at {
             return false;
         }
         report
@@ -53,12 +54,11 @@ impl NoteSyncApp {
     }
 
     fn start_ai_analysis(&mut self, problem: Problem) {
-        let git = self.config.lock().unwrap().git_path.clone();
         let home = directories::BaseDirs::new()
             .map(|dirs| dirs.home_dir().to_path_buf())
             .unwrap_or_default();
         self.ai
-            .start(git, problem, crate::tool_path::command_path(&home));
+            .send_reviewed(problem, crate::tool_path::command_path(&home));
     }
 
     pub(super) fn show_ai_shortcut(&mut self, ui: &mut egui::Ui) {
@@ -112,7 +112,7 @@ impl NoteSyncApp {
             .as_ref()
             .is_some_and(|p| !self.problem_is_current(p))
         {
-            self.ai.consent = None;
+            self.ai.dismiss();
         }
         let problem = self.ai.asked_about.clone().or_else(|| self.ai_problem());
         if let Some(problem) = problem {
@@ -135,14 +135,31 @@ impl NoteSyncApp {
             });
         }
         if let Some(problem) = self.ai.consent.clone() {
+            self.ai
+                .prepare(self.config.lock().unwrap().git_path.clone(), &problem);
             let response = egui::Modal::new(egui::Id::new("ai-consent")).show(ui.ctx(), |ui| {
                 ui.set_max_width(470.0);
                 ui.heading("將診斷資訊交給 AI 分析？");
-                ui.label(problem.folder.display().to_string());
                 ui.label(ASK_HINT);
-                ui.label("傳送內容包含資料夾路徑、錯誤訊息、分支與遠端資訊、提交訊息及檔名。");
+                ui.label("請檢查路徑、檔名及提交訊息。可直接刪改，程式會從空白暫存目錄啟動 CLI，以下方文字作為輸入。CLI 仍使用自身的全域設定。");
+                if let Some(draft) = self.ai.preview.as_mut() {
+                    egui::ScrollArea::vertical().max_height(ui.ctx().screen_rect().height() * 0.30).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(draft).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                    });
+                    if ui.button("遮蔽資料夾與常見憑證").clicked() {
+                        *draft = crate::ai_assist::mask_credentials(&draft.replace(problem.folder.to_string_lossy().as_ref(), "[資料夾]"));
+                    }
+                } else if self.ai.preview_failed {
+                    ui.colored_label(ui.visuals().error_fg_color, "無法產生診斷預覽，請取消後重試。");
+                } else {
+                    ui.spinner();
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                }
                 ui.horizontal(|ui| {
-                    if ui.button("同意並分析").clicked() {
+                    if ui
+                        .add_enabled(self.ai.preview.as_ref().is_some_and(|s| !s.trim().is_empty()), egui::Button::new("同意並分析"))
+                        .clicked()
+                    {
                         Some(true)
                     } else if ui.button("取消").clicked() {
                         Some(false)
@@ -153,10 +170,9 @@ impl NoteSyncApp {
                 .inner
             });
             if response.inner == Some(true) && self.problem_is_current(&problem) {
-                self.ai.consent = None;
                 self.start_ai_analysis(problem);
             } else if response.inner == Some(false) || response.should_close() {
-                self.ai.consent = None;
+                self.ai.dismiss();
             }
         }
         if let Some(problem) = &self.ai.asked_about {

@@ -8,6 +8,89 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[test]
+fn slow_version_lookup_keeps_source_and_preview_readable_and_can_be_cancelled() {
+    let (tmp, mut app) = super::tests::fixture();
+    let manager = tempfile::tempdir().unwrap();
+    app.runtime = Some(Runtime::test_manager(
+        manager.path(),
+        r#"
+        case "$*" in
+            *"retention plan --keep 3") echo $$ > lookup.pid; sleep 6; exit 9 ;;
+            *"instructions plan") cat preview.json ;;
+            *) touch unexpected-write; exit 7 ;;
+        esac
+    "#,
+    ));
+    fs::write(manager.path().join("preview.json"), serde_json::json!({
+        "clis":["codex"],"plan_hash":"a".repeat(64),"release_hash":"b".repeat(64),
+        "changes":[{"path":"core.md","changed":true,"before":{"kind":"absent"},"after":{"kind":"file"}}],
+        "warnings":[],"noop":false
+    }).to_string()).unwrap();
+    let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    app.page = Page::Versions;
+    click(&mut app, &ctx, "舊版本與空間清理");
+    click(&mut app, &ctx, "查詢本機版本");
+    let until = Instant::now() + Duration::from_secs(4);
+    while !manager.path().join("lookup.pid").exists() {
+        assert!(Instant::now() < until, "lookup did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    click(&mut app, &ctx, "指令與技能");
+    let editor = render(&mut app, &ctx, vec![]);
+    assert!(editor.contains_key("取消查詢"), "{:?}", editor.keys());
+    assert!(editor.keys().any(|s| s.contains("已等待")));
+    app.read_doc(
+        &ctx,
+        Document {
+            relative: "core.md".into(),
+            kind: DocumentKind::Instruction,
+        },
+    );
+    while app.job.is_some() {
+        assert!(Instant::now() < until);
+        app.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.draft.as_ref().unwrap().text, "Original");
+    app.draft.as_mut().unwrap().text.push('!');
+    app.save(&ctx);
+    assert!(app.job.is_none());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("core.md")).unwrap(),
+        "Original"
+    );
+    app.draft.as_mut().unwrap().text.pop();
+    click(&mut app, &ctx, "發布變更");
+    click(&mut app, &ctx, "預覽變更");
+    while app.job.is_some() {
+        assert!(Instant::now() < until);
+        app.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.plan.as_ref().is_some_and(|plan| plan.can_apply));
+    app.publish(&ctx);
+    assert!(app.job.is_none() && app.plan.is_some());
+    click(&mut app, &ctx, "取消查詢");
+    while app.busy() {
+        assert!(Instant::now() < until);
+        app.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.retention.is_none());
+    assert!(app.deployment_ready());
+    assert!(!manager.path().join("unexpected-write").exists());
+    let pid = fs::read_to_string(manager.path().join("lookup.pid")).unwrap();
+    assert!(!std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
 fn render(
     app: &mut HarnessApp,
     ctx: &egui::Context,
@@ -62,6 +145,49 @@ fn click(app: &mut HarnessApp, ctx: &egui::Context, label: &str) {
         ctx,
         vec![egui::Event::PointerMoved(pos), button(true), button(false)],
     );
+}
+
+#[test]
+fn workbench_comparison_reads_selected_source_and_displays_line_changes() {
+    let (_source, mut app) = super::tests::fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::test_manager(temp.path(), "touch launched");
+    let hash = "c".repeat(64);
+    let state = temp.path().join("state");
+    let release = state.join("releases").join(&hash);
+    let profile = "{}";
+    fs::create_dir_all(release.join("profiles")).unwrap();
+    fs::write(release.join("profiles/harness.json"), profile).unwrap();
+    fs::write(release.join("release.json"),serde_json::json!({"hash":hash,"files":{
+        "profiles/harness.json":{"kind":"file","hash":crate::safe_files::digest(profile.as_bytes())}
+    }}).to_string()).unwrap();
+    fs::write(
+        state.join("active.json"),
+        serde_json::json!({"clis":{"codex":{"release_hash":hash}},"expected":{}}).to_string(),
+    )
+    .unwrap();
+    app.runtime = Some(runtime);
+    app.page = Page::Publish;
+    let ctx = egui::Context::default();
+    click(&mut app, &ctx, "逐行比較部署與來源");
+    click(&mut app, &ctx, "逐行比較");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let frame = render(&mut app, &ctx, vec![]);
+        if frame
+            .keys()
+            .any(|line| line.contains("左側移除 1 行 · 右側新增 1 行"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing diff {:?}", frame.keys());
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!temp.path().join("launched").exists());
+    click(&mut app, &ctx, "健康檢查");
+    assert!(render(&mut app, &ctx, vec![]).contains_key("執行驗證 NOT RUN"));
+    click(&mut app, &ctx, "關閉");
+    assert!(app.inspector.is_none());
 }
 
 #[test]

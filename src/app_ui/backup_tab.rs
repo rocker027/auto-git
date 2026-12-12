@@ -82,13 +82,21 @@ impl NoteSyncApp {
 
     fn show_schedule_row(&mut self, ui: &mut egui::Ui) {
         let mut automatic = !self.scheduler.is_paused();
-        let seconds = self.config.lock().unwrap().check_interval().as_secs();
+        let (seconds, individual) = {
+            let config = self.config.lock().unwrap();
+            let individual = config.policies.iter().any(|p| {
+                config.folders.contains(&p.folder) && (p.paused || p.interval_secs.is_some())
+            });
+            (config.check_interval().as_secs(), individual)
+        };
         let interval = if seconds.is_multiple_of(60) {
             format!("{} 分鐘", seconds / 60)
         } else {
             format!("{seconds} 秒")
         };
-        let caption = if automatic {
+        let caption = if automatic && individual {
+            format!("預設每 {interval} 檢查，各資料夾依自己的排程執行。")
+        } else if automatic {
             let remaining = self
                 .scheduler
                 .last_report()
@@ -124,17 +132,19 @@ impl NoteSyncApp {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(RichText::new("遠端備份").size(15.5).strong());
             let mut push = self.config.lock().unwrap().auto_push;
+            let mut notify = self.config.lock().unwrap().notify_failures;
+            if ui.checkbox(&mut notify, "連續失敗或待確認時通知我").changed() {
+                self.update_config(|c| c.notify_failures = notify);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().interact_size.y = 24.0;
                 if ui.checkbox(&mut push, "自動推送").changed() {
                     self.set_auto_push(push);
                 }
                 ui.label(
-                    RichText::new(
-                        "開啟後會推送目前分支的所有待傳提交，包含先前的歷史與非筆記檔案。",
-                    )
-                    .small()
-                    .color(widgets::secondary_color(ui)),
+                    RichText::new("推送會包含整條分支的待傳歷史。僅備份筆記與附件時，範圍外變更會先暫停並請你確認。")
+                        .small()
+                        .color(widgets::secondary_color(ui)),
                 );
             });
         });
@@ -146,6 +156,11 @@ impl NoteSyncApp {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("備份資料夾").size(15.5).strong());
+                if let Some(root) = self.folders().first() {
+                    if ui.button("時間軸與復原").clicked() {
+                        self.open_recovery(root.clone(), false);
+                    }
+                }
                 ui.add_space(4.0);
                 ui.spacing_mut().interact_size.y = 26.0;
                 self.show_add_hub(ui, false);
@@ -155,7 +170,7 @@ impl NoteSyncApp {
             });
             self.show_folder_error(ui);
             let config = self.config.lock().unwrap().clone();
-            let folders = config.folders;
+            let folders = config.folders.clone();
             let report = self.scheduler.last_report();
             if folders.is_empty() {
                 widgets::secondary_label(ui, "尚未加入備份資料夾。");
@@ -163,7 +178,9 @@ impl NoteSyncApp {
             }
             for folder in &folders {
                 ui.push_id(folder, |ui| {
-                    if show_folder_row(ui, &folder_label(folder, &folders), folder) {
+                    if folder_row(ui, &folder_label(folder, &folders), folder, |ui| {
+                        ui.menu_button("設定", |ui| self.folder_controls(ui, folder, &config));
+                    }) {
                         self.remove_folder(folder);
                         return;
                     }
@@ -172,7 +189,31 @@ impl NoteSyncApp {
                     } else {
                         "整個儲存庫"
                     };
-                    self.show_folder_result(ui, folder, scope, report.as_ref(), config.auto_push);
+                    let policy = config.policy(folder);
+                    let mut settings = Vec::new();
+                    if policy.paused {
+                        settings.push("已暫停排程".to_owned());
+                    } else if policy.interval_secs.is_some() {
+                        let secs = config.interval(folder).as_secs();
+                        settings.push(if secs.is_multiple_of(60) {
+                            format!("每 {} 分鐘檢查", secs / 60)
+                        } else {
+                            format!("每 {secs} 秒檢查")
+                        });
+                    }
+                    if policy.local_only {
+                        settings.push("僅本機".to_owned());
+                    }
+                    if !settings.is_empty() {
+                        ui.small(settings.join(" · "));
+                    }
+                    self.show_folder_result(
+                        ui,
+                        folder,
+                        scope,
+                        report.as_ref(),
+                        config.may_push(folder),
+                    );
                 });
             }
         });
@@ -226,25 +267,35 @@ impl NoteSyncApp {
                 let idle = !self.scheduler.is_running()
                     && !self.scheduler.is_pushing()
                     && !self.has_unsaved_note();
+                let review = scope == "筆記與附件"
+                    && self
+                        .scheduler
+                        .failed_target(folder)
+                        .is_some_and(|p| !p.outside.is_empty());
                 if matches!(push, Some(FolderPush::Failed(_)))
                     && auto_push
                     && ui
-                        .add_enabled(idle, egui::Button::new("重新推送"))
+                        .add_enabled(
+                            idle,
+                            egui::Button::new(if review {
+                                "檢視並確認推送"
+                            } else {
+                                "重新推送"
+                            }),
+                        )
                         .clicked()
                 {
-                    self.scheduler.retry_push(folder, report.started_at);
+                    if review {
+                        self.inspect_push(folder, Some(report.checked(folder)));
+                    } else {
+                        self.scheduler.retry_push(folder, report.checked(folder));
+                    }
                 }
-                self.show_folder_ai(ui, folder, &detail, report.started_at);
+                self.show_folder_ai(ui, folder, &detail, report.checked(folder));
             });
             ui.collapsing("查看原因", |ui| {
                 ui.add(egui::Label::new(&detail).wrap());
             });
-        }
-    }
-
-    fn set_auto_push(&mut self, is_on: bool) {
-        if self.update_config(|cfg| cfg.auto_push = is_on) && is_on && !self.scheduler.is_paused() {
-            self.scheduler.request_now();
         }
     }
 
@@ -308,7 +359,16 @@ fn show_backup_status(ui: &mut egui::Ui, line: &StatusLine) {
 }
 
 /// Fixed-height single-line folder row: folder name and path on the left, 「移除」 on the right.
+#[cfg(test)]
 fn show_folder_row(ui: &mut egui::Ui, label: &str, folder: &Path) -> bool {
+    folder_row(ui, label, folder, |_| {})
+}
+fn folder_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    folder: &Path,
+    controls: impl FnOnce(&mut egui::Ui),
+) -> bool {
     let error = ui.visuals().error_fg_color;
     let secondary = widgets::secondary_color(ui);
     let full_path = folder.display().to_string();
@@ -323,6 +383,7 @@ fn show_folder_row(ui: &mut egui::Ui, label: &str, folder: &Path) -> bool {
                     let removed = widgets::add_ghost_button(ui, "移除", error)
                         .on_hover_text(REMOVE_HINT)
                         .clicked();
+                    controls(ui);
                     let info_width = ui.available_width();
                     ui.allocate_ui_with_layout(
                         vec2(info_width, FOLDER_INNER_HEIGHT),

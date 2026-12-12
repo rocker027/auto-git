@@ -2,6 +2,23 @@ use super::*;
 use serde_json::json;
 use std::fs;
 
+#[cfg(unix)]
+impl Runtime {
+    pub(crate) fn test_manager(dir: &Path, script: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir.canonicalize().unwrap();
+        let python = root.join("fixture-manager");
+        fs::write(&python, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            python,
+            home: root.clone(),
+            state: root.join("state"),
+            root,
+        }
+    }
+}
+
 #[test]
 fn labels_attach_to_matching_hash_even_when_deployments_change_between_reads() {
     let old = "a".repeat(64);

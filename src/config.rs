@@ -5,7 +5,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FolderPolicy {
+    pub folder: PathBuf,
+    pub paused: bool,
+    pub local_only: bool,
+    pub interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     /// Watched note folder roots (absolute paths).
     pub folders: Vec<PathBuf>,
@@ -31,6 +40,12 @@ pub struct AppConfig {
     pub notes_only: Vec<PathBuf>,
     #[serde(default)]
     pub pinned: Vec<PathBuf>,
+    #[serde(default)]
+    pub saved_searches: Vec<String>,
+    #[serde(default)]
+    pub notify_failures: bool,
+    #[serde(default)]
+    pub policies: Vec<FolderPolicy>,
 }
 
 impl Default for AppConfig {
@@ -46,11 +61,39 @@ impl Default for AppConfig {
             auto_push: false,
             notes_only: Vec::new(),
             pinned: Vec::new(),
+            saved_searches: Vec::new(),
+            notify_failures: false,
+            policies: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
+    pub fn policy(&self, folder: &Path) -> FolderPolicy {
+        self.policies
+            .iter()
+            .find(|p| p.folder == folder)
+            .cloned()
+            .unwrap_or_else(|| FolderPolicy {
+                folder: folder.to_owned(),
+                ..Default::default()
+            })
+    }
+    pub fn may_push(&self, folder: &Path) -> bool {
+        let p = self.policy(folder);
+        self.auto_push && self.folders.iter().any(|f| f == folder) && !p.local_only && !p.paused
+    }
+    pub fn interval(&self, folder: &Path) -> Duration {
+        Duration::from_secs(
+            self.policy(folder)
+                .interval_secs
+                .unwrap_or(self.check_interval_secs)
+                .max(30),
+        )
+    }
+    pub(crate) fn save_if_current(&self, expected: &Self) -> Result<()> {
+        self.write_at(&Self::config_path()?, Some(expected))
+    }
     pub fn check_interval(&self) -> Duration {
         Duration::from_secs(self.check_interval_secs.max(30))
     }
@@ -73,9 +116,26 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::config_path()?;
+        self.write_at(&Self::config_path()?, None)
+    }
+
+    fn write_at(&self, path: &Path, expected: Option<&Self>) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+        }
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("write.lock"))?;
+        lock.try_lock().context("另一個視窗正在儲存設定，請重試")?;
+        if let Some(expected) = expected {
+            let current = match fs::read(path) {
+                Ok(bytes) => serde_json::from_slice::<Self>(&bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+                Err(e) => return Err(e.into()),
+            };
+            anyhow::ensure!(&current == expected, "設定已在別處變更，請重新讀取後再試。");
         }
         let raw = serde_json::to_string_pretty(self)?;
         use std::io::Write;
@@ -83,7 +143,7 @@ impl AppConfig {
             tempfile::NamedTempFile::new_in(path.parent().context("no config directory")?)?;
         file.write_all(raw.as_bytes())?;
         file.as_file().sync_all()?;
-        file.persist(&path)
+        file.persist(path)
             .with_context(|| format!("write config {}", path.display()))?;
         Ok(())
     }
@@ -97,6 +157,7 @@ impl AppConfig {
 
     pub fn remove_folder(&mut self, folder: &Path) {
         self.folders.retain(|existing| existing != folder);
+        self.policies.retain(|p| p.folder != folder);
         self.notes_only.retain(|existing| existing != folder);
         self.pinned
             .retain(|path| self.folders.iter().any(|root| path.starts_with(root)));
@@ -165,5 +226,22 @@ mod tests {
         assert_eq!(cfg.pinned, vec![cfg.folders[0].join("kept.md")]);
         assert_eq!(cfg.folders.len(), 1);
         assert_eq!(cfg.folders[0], fs::canonicalize(kept.path()).unwrap());
+    }
+    #[test]
+    fn workbench_stale_settings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let old = AppConfig {
+            auto_push: true,
+            ..Default::default()
+        };
+        old.write_at(&path, None).unwrap();
+        AppConfig::default().write_at(&path, Some(&old)).unwrap();
+        assert!(old.write_at(&path, Some(&old)).is_err());
+        assert!(
+            !serde_json::from_slice::<AppConfig>(&fs::read(path).unwrap())
+                .unwrap()
+                .auto_push
+        );
     }
 }

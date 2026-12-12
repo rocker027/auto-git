@@ -46,6 +46,10 @@ pub(crate) struct PushTarget {
     upstream: Upstream,
     tip: String,
     destinations: Vec<u8>,
+    base: Option<String>,
+    pub(crate) commits: usize,
+    pub(crate) paths: Vec<String>,
+    pub(crate) outside: Vec<String>,
 }
 
 /// Pushes only when the current branch is ahead of its upstream, so a push
@@ -60,11 +64,78 @@ pub(crate) fn guarded_push(
     timeout: Duration,
     approve: impl FnOnce(&PushTarget) -> bool,
 ) -> Result<PushOutcome> {
-    let Some(upstream) = upstream_of_head(git, repo)? else {
+    let Some(target) = preview(git, repo)? else {
         return Ok(PushOutcome::NoUpstream);
     };
+    if !approve(&target) || resolve(git, repo)?.as_ref() != Some(&target.binding()) {
+        bail!("本機版本、上游或推送設定已變更。請重新備份。");
+    }
+    if target.commits == 0 {
+        return Ok(PushOutcome::UpToDate);
+    }
+    push(git, repo, &target, timeout)?;
+    Ok(PushOutcome::Pushed {
+        commits: target.commits,
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct Binding {
+    upstream: Upstream,
+    tip: String,
+    destinations: Vec<u8>,
+    base: Option<String>,
+}
+impl PushTarget {
+    fn binding(&self) -> Binding {
+        Binding {
+            upstream: self.upstream.clone(),
+            tip: self.tip.clone(),
+            destinations: self.destinations.clone(),
+            base: self.base.clone(),
+        }
+    }
+    pub(crate) fn label(&self) -> String {
+        // A remote alias can stay the same when the destination changes. Never
+        // put URL credentials, query values or a full local path on screen.
+        let url = String::from_utf8_lossy(&self.destinations);
+        let url = url.trim_end().split(['?', '#']).next().unwrap_or_default();
+        let site = if let Some((_, rest)) = url.split_once("://") {
+            rest.split('/')
+                .next()
+                .unwrap_or_default()
+                .rsplit('@')
+                .next()
+                .unwrap_or_default()
+        } else if let Some((host, _)) = url.split_once(':') {
+            host.rsplit('@').next().unwrap_or_default()
+        } else {
+            ""
+        };
+        let site = if site.is_empty() {
+            "本機路徑"
+        } else {
+            site
+        };
+        format!(
+            "{}/{} · {:.10} · {}（目的地 {:.10}）",
+            self.upstream.remote,
+            self.upstream.remote_ref.trim_start_matches("refs/heads/"),
+            self.tip,
+            site,
+            crate::safe_files::digest(&self.destinations)
+        )
+    }
+    pub(crate) fn initial(&self) -> bool {
+        self.base.is_none()
+    }
+}
+
+fn resolve(git: &Path, repo: &Path) -> Result<Option<Binding>> {
+    let Some(upstream) = upstream_of_head(git, repo)? else {
+        return Ok(None);
+    };
     let tip = run_git(git, repo, &["rev-parse", "--verify", &upstream.branch])?;
-    let commits = commits_ahead(git, repo, &upstream.branch)?;
     let urls = run_git(
         git,
         repo,
@@ -78,21 +149,110 @@ pub(crate) fn guarded_push(
         ],
     )?;
     if !tip.status.success() || !urls.status.success() || urls.stdout.is_empty() {
-        bail!("無法確認目前版本或推送目的地，請檢查遠端設定。");
+        bail!("無法確認目前版本或推送目的地，請檢查遠端設定。")
     }
-    let target = PushTarget {
+    let url = urls.stdout.strip_suffix(b"\n").unwrap_or(&urls.stdout);
+    if url.is_empty() || url.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        bail!("此遠端設定多個推送目的地，請在 Git 逐一確認。")
+    }
+    let fetch = run_git(git, repo, &["remote", "get-url", "--", &upstream.remote])?;
+    let tracking = run_git(git, repo, &["rev-parse", "--verify", "-q", "@{u}"])?;
+    // A separate push destination may not have received the fetch history.
+    let base = if !fetch.status.success() || fetch.stdout != urls.stdout {
+        None
+    } else if tracking.status.success() {
+        Some(String::from_utf8(tracking.stdout)?.trim().to_owned())
+    } else if tracking.status.code() == Some(1) {
+        None
+    } else {
+        bail!("無法確認上游版本")
+    };
+    Ok(Some(Binding {
         upstream,
         tip: String::from_utf8(tip.stdout)?.trim().to_owned(),
         destinations: urls.stdout,
+        base,
+    }))
+}
+
+/// Inspect every parent, including merged branches and files deleted before HEAD.
+pub(crate) fn preview(git: &Path, repo: &Path) -> Result<Option<PushTarget>> {
+    let Some(Binding {
+        upstream,
+        tip,
+        destinations,
+        base,
+    }) = resolve(git, repo)?
+    else {
+        return Ok(None);
     };
-    if !approve(&target) {
-        bail!("本機版本、上游或推送設定已變更。請重新備份。");
+    let range = base
+        .as_ref()
+        .map_or_else(|| tip.clone(), |base| format!("{base}..{tip}"));
+    let count = run_git(
+        git,
+        repo,
+        &["--no-replace-objects", "rev-list", "--count", &range, "--"],
+    )?;
+    if !count.status.success() {
+        bail!("無法計算待傳版本")
     }
-    if commits == 0 {
-        return Ok(PushOutcome::UpToDate);
+    let commits = String::from_utf8(count.stdout)?.trim().parse::<usize>()?;
+    let mut paths = std::collections::BTreeSet::new();
+    let mut outside = std::collections::BTreeSet::new();
+    if commits > 0 {
+        let shallow = run_git(git, repo, &["rev-parse", "--is-shallow-repository"])?;
+        if !shallow.status.success() || shallow.stdout != b"false\n" {
+            bail!("歷史不完整，請先補齊 Git 歷史再推送。")
+        }
+        let log = run_git(
+            git,
+            repo,
+            &[
+                "--no-replace-objects",
+                "log",
+                "--root",
+                "--full-history",
+                "-m",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--format=",
+                "--name-only",
+                "-z",
+                &range,
+                "--",
+            ],
+        )?;
+        if !log.status.success() {
+            bail!("無法檢查待傳歷史，已停止推送。")
+        }
+        for (display, scoped) in outgoing_paths(&log.stdout)? {
+            if !scoped {
+                outside.insert(display.clone());
+            }
+            paths.insert(display);
+        }
     }
-    push(git, repo, &target, timeout)?;
-    Ok(PushOutcome::Pushed { commits })
+    Ok(Some(PushTarget {
+        upstream,
+        tip,
+        destinations,
+        base,
+        commits,
+        paths: paths.into_iter().collect(),
+        outside: outside.into_iter().collect(),
+    }))
+}
+
+fn outgoing_paths(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, bool>> {
+    let mut result = std::collections::BTreeMap::new();
+    for raw in bytes.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let name = std::str::from_utf8(raw).context("有無法辨識的檔名，請在 Git 確認")?;
+        let display = name.chars().flat_map(char::escape_debug).collect();
+        result.insert(display, crate::git_ops::is_note_asset(Path::new(name)));
+    }
+    Ok(result)
 }
 
 fn upstream_of_head(git: &Path, repo: &Path) -> Result<Option<Upstream>> {
@@ -124,52 +284,74 @@ fn upstream_of_head(git: &Path, repo: &Path) -> Result<Option<Upstream>> {
     }))
 }
 
-/// Commits on the branch that its upstream does not have, as last seen locally.
-/// An upstream that was never fetched (a fresh clone of an empty repo) has no
-/// local ref yet, so every commit counts. Any other failure is an error.
-fn commits_ahead(git: &Path, repo: &Path, branch: &str) -> Result<usize> {
-    // `@{u}` takes the short name; the full ref keeps a tag of the same name out.
-    let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-    let upstream = format!("{short}@{{u}}");
-    let is_fetched = run_git(git, repo, &["rev-parse", "--verify", "-q", &upstream])?
-        .status
-        .success();
-    let range = if is_fetched {
-        format!("{upstream}..{branch}")
-    } else {
-        branch.to_string()
-    };
-    let out = run_git(git, repo, &["rev-list", "--count", &range, "--"])?;
-    if !out.status.success() {
-        bail!(
-            "git rev-list failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .context("parse git rev-list --count")
-}
-
 /// The refspec pins the reviewed commit and destination, so it does not depend
 /// on the user's `push.default` and no other branch is ever sent. The two
 /// flags keep `push.followTags` and `push.recurseSubmodules` from sending more.
 fn push(git: &Path, repo: &Path, target: &PushTarget, timeout: Duration) -> Result<()> {
+    use std::hash::{BuildHasher, RandomState};
     let upstream = &target.upstream;
     let refspec = format!("{}:{}", target.tip, upstream.remote_ref);
-    let mut command = Command::new(git);
+    // Keep the named remote (tracking ref and hooks), but replace its repeatable
+    // pushurl list in the child. Git has already expanded insteadOf once. Give
+    // it a one-use key to expand to the approved URL, never the URL to rewrite
+    // again. The URL, which can contain credentials, stays out of argv.
+    let destination = std::str::from_utf8(&target.destinations)
+        .context("無法辨識推送目的地")?
+        .trim_end_matches('\n');
+    if upstream.remote.contains('=') {
+        bail!("無法固定這個遠端的設定，請改用 Git 推送。")
+    }
+    let key = format!("remote.{}.pushurl", upstream.remote);
+    let alias = format!("harness-{:016x}", RandomState::new().hash_one(&target.tip));
+    let index = std::env::var("GIT_CONFIG_COUNT")
+        .unwrap_or_else(|_| "0".into())
+        .parse::<u32>()
+        .context("無法讀取 Git 環境設定")?;
+    let pinned = || {
+        let mut cmd = Command::new(git);
+        cmd.current_dir(repo)
+            .env("GIT_CONFIG_COUNT", (u64::from(index) + 1).to_string())
+            .env(
+                format!("GIT_CONFIG_KEY_{index}"),
+                format!("url.{destination}.insteadOf"),
+            )
+            .env(format!("GIT_CONFIG_VALUE_{index}"), &alias)
+            .arg("-c")
+            .arg(format!("{key}="))
+            .arg("-c")
+            .arg(format!("{key}={alias}"));
+        cmd
+    };
+    // Older Git versions may append URLs instead of clearing them. Fail
+    // closed if this Git cannot represent exactly the destination we bound.
+    let check = pinned()
+        .args([
+            "remote",
+            "get-url",
+            "--push",
+            "--all",
+            "--",
+            &upstream.remote,
+        ])
+        .output()
+        .context("無法核對 Git 推送目的地")?;
+    if !check.status.success() || check.stdout != target.destinations {
+        bail!("無法固定唯一推送目的地，請在 Git 確認。");
+    }
+    let mut command = pinned();
     command
         .args(["push", "--no-follow-tags", "--no-recurse-submodules", "--"])
         .args([&upstream.remote, &refspec])
-        .current_dir(repo)
         // The app has no terminal: a missing credential must fail, not wait.
         .env("GIT_TERMINAL_PROMPT", "0")
         // English messages, so the status line can tell the causes apart.
         .env("LC_ALL", "C");
     let (status, stderr) = run_with_deadline(command, timeout)?;
     if !status.success() {
-        bail!("git push failed: {}", stderr.trim());
+        bail!(
+            "git push failed: {}",
+            crate::ai_assist::mask_credentials(stderr.trim())
+        );
     }
     Ok(())
 }
@@ -183,7 +365,7 @@ fn run_with_deadline(mut command: Command, timeout: Duration) -> Result<(ExitSta
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawn {command:?}"))?;
+        .context("無法啟動 Git 推送")?;
     let stderr = read_in_background(child.stderr.take());
     let deadline = Instant::now() + timeout;
     loop {
@@ -566,5 +748,113 @@ mod tests {
         let (status, stderr) = run_with_deadline(command, SHORT).unwrap();
         assert_eq!(status.code(), Some(3));
         assert_eq!(stderr.trim(), "boom");
+    }
+    #[test]
+    fn workbench_outgoing_names_and_separate_push_destination() {
+        assert!(outgoing_paths(b"normal.md\0invalid-\xff.md\0").is_err());
+        let files = outgoing_paths(b"draft.md\0.hidden/private.md\0a\nb.txt\0").unwrap();
+        assert!(files["draft.md"]);
+        assert!(!files[".hidden/private.md"] && !files["a\\nb.txt"]);
+        let (_dir, _, notes) = remote_and_clone();
+        git(
+            &notes,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://user:secret@example.invalid/project?token=private",
+            ],
+        );
+        let plan = preview(Path::new("git"), &notes).unwrap().unwrap();
+        assert!(plan.initial() && !plan.paths.is_empty());
+        let label = plan.label();
+        assert!(
+            label.contains("example.invalid")
+                && !label.contains("secret")
+                && !label.contains("private")
+        );
+    }
+    #[test]
+    fn workbench_destination_is_bound() {
+        let (_dir, _, notes) = remote_and_clone();
+        let other = _dir.path().join("other.git");
+        git(_dir.path(), &["clone", "--bare", "notes", "other.git"]);
+        let before = git(&other, &["rev-parse", "main"]);
+        commit_file(&notes, "later.md");
+        let result = guarded_push(Path::new("git"), &notes, SHORT, |_| {
+            git(
+                &notes,
+                &[
+                    "remote",
+                    "set-url",
+                    "--push",
+                    "origin",
+                    other.to_str().unwrap(),
+                ],
+            );
+            true
+        });
+        assert_eq!(before, git(&other, &["rev-parse", "main"]));
+        assert!(result.is_err());
+    }
+    #[test]
+    fn workbench_push_does_not_re_resolve_a_changed_remote_alias() {
+        let (dir, remote, notes) = remote_and_clone();
+        let other = dir.path().join("other.git");
+        git(dir.path(), &["clone", "--bare", "notes", "other.git"]);
+        let before = git(&other, &["rev-parse", "main"]);
+        commit_file(&notes, "approved.md");
+        let git_path = Path::new("git");
+        let target = preview(git_path, &notes).unwrap().unwrap();
+        assert!(resolve(git_path, &notes).unwrap().unwrap() == target.binding());
+        // The alias is changed after the last configuration check, just
+        // before the child process reads its own copy of the config.
+        git(
+            &notes,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                other.to_str().unwrap(),
+            ],
+        );
+        let result = push(git_path, &notes, &target, SHORT);
+        assert_eq!(git(&other, &["rev-parse", "main"]), before);
+        if result.is_ok() {
+            assert_eq!(git(&remote, &["rev-parse", "main"]), target.tip);
+        }
+    }
+
+    #[test]
+    fn workbench_rename_cannot_hide_the_previous_out_of_scope_name() {
+        let (_dir, _, notes) = remote_and_clone();
+        commit_file(&notes, "private.txt");
+        git(&notes, &["mv", "private.txt", "published.md"]);
+        git(&notes, &["commit", "-m", "rename into note scope"]);
+        let plan = preview(Path::new("git"), &notes).unwrap().unwrap();
+        assert_eq!(plan.outside, ["private.txt"]);
+        assert!(plan.paths.contains(&"published.md".to_string()));
+    }
+
+    #[test]
+    fn workbench_missing_tracking_and_merge_side() {
+        let (_dir, _, notes) = remote_and_clone();
+        git(&notes, &["checkout", "-b", "side"]);
+        commit_file(&notes, "private.txt");
+        git(&notes, &["rm", "private.txt"]);
+        git(&notes, &["commit", "-m", "remove"]);
+        git(&notes, &["checkout", "main"]);
+        commit_file(&notes, "latest.md");
+        git(&notes, &["merge", "--no-ff", "side", "-m", "merge"]);
+        let plan = preview(Path::new("git"), &notes).unwrap().unwrap();
+        assert_eq!(plan.outside, ["private.txt"]);
+        assert_eq!(plan.commits, 4);
+        git(&notes, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let all = preview(Path::new("git"), &notes).unwrap().unwrap();
+        assert!(all.initial());
+        assert_eq!(all.commits, 5);
+        assert!(all.paths.contains(&"first.md".into()));
     }
 }

@@ -3,9 +3,7 @@
 
 use crate::git_ops::run_git;
 use anyhow::{anyhow, bail, Context, Result};
-use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +15,7 @@ const MAX_NAME_TRIES: usize = 100;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteVersion {
     pub rev: String,
+    pub historical_path: PathBuf,
     pub committed_at: SystemTime,
     /// Local time as `YYYY-MM-DD HH:MM`, formatted by git.
     pub when: String,
@@ -41,8 +40,12 @@ pub enum HistoryError {
 
 /// Folder and file name of a note; git runs in the folder so paths stay relative to it.
 fn split_note(note: &Path) -> Result<(&Path, &OsStr)> {
-    let folder = note.parent().ok_or_else(|| anyhow!("no folder for {}", note.display()))?;
-    let name = note.file_name().ok_or_else(|| anyhow!("no file name in {}", note.display()))?;
+    let folder = note
+        .parent()
+        .ok_or_else(|| anyhow!("no folder for {}", note.display()))?;
+    let name = note
+        .file_name()
+        .ok_or_else(|| anyhow!("no file name in {}", note.display()))?;
     Ok((folder, name))
 }
 
@@ -76,71 +79,97 @@ fn has_commits(git: &Path, folder: &Path) -> Result<bool> {
     Ok(head.status.success())
 }
 
-/// Newest first, at most MAX_VERSIONS. Renames are not followed, and commits that
-/// deleted the note are left out (they have no text to show).
+/// Version paths are relative to the Git work tree, even across directory moves.
 pub fn note_versions(git: &Path, note: &Path) -> Result<Vec<NoteVersion>, HistoryError> {
+    versions(git, note, MAX_VERSIONS)
+}
+pub(crate) fn versions(
+    git: &Path,
+    note: &Path,
+    limit: usize,
+) -> Result<Vec<NoteVersion>, HistoryError> {
     let (folder, name) = split_note(note).map_err(failed)?;
     if !has_commits(git, folder).map_err(failed)? {
         return Err(HistoryError::NoVersions);
     }
-    let limit = format!("-n{MAX_VERSIONS}");
-    let args: Vec<&OsStr> = vec![
-        // File names such as `[草稿].md` or `:x.md` must not act as patterns or magic.
-        OsStr::new("--literal-pathspecs"),
-        OsStr::new("log"),
-        OsStr::new(&limit),
-        // Explicit kinds: an exclude-only filter (`d`) matches nothing on git 2.50.
-        OsStr::new("--diff-filter=ACMRT"),
-        // Keep merges where the note was edited (against the first parent), and no patch
-        // text, which could otherwise be misread as version lines.
-        OsStr::new("--diff-merges=first-parent"),
-        OsStr::new("--no-patch"),
-        OsStr::new("--date=format-local:%Y-%m-%d %H:%M"),
-        OsStr::new("--format=%H%x09%ct%x09%cd"),
-        OsStr::new("--"),
-        name,
-    ];
-    let out = run_git(git, folder, &args).map_err(failed)?;
-    if !out.status.success() {
-        let raw = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(HistoryError::Failed(format!("git log failed: {raw}")));
+    let log = crate::timeline::history(git, folder, limit, Some(name)).map_err(failed)?;
+    let mut versions = Vec::new();
+    for entry in log {
+        let Some(change) = entry.changes.first() else {
+            continue;
+        };
+        if change.action == 'D' {
+            continue;
+        }
+        let Some(committed_at) = UNIX_EPOCH.checked_add(Duration::from_secs(entry.secs)) else {
+            continue;
+        };
+        versions.push(NoteVersion {
+            rev: entry.rev,
+            when: entry.when,
+            committed_at,
+            historical_path: change.path.clone(),
+        });
+        if change.action == 'C' {
+            break;
+        }
     }
-    let versions: Vec<NoteVersion> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(parse_version_line)
-        .collect();
     if versions.is_empty() {
         return Err(HistoryError::NoVersions);
     }
     Ok(versions)
 }
+pub(crate) fn version_text(
+    git: &Path,
+    note: &Path,
+    version: &NoteVersion,
+) -> Result<String, VersionTextError> {
+    let (folder, _) = split_note(note).map_err(|e| VersionTextError::Failed(e.to_string()))?;
+    crate::timeline::blob(git, folder, &version.rev, &version.historical_path)
+        .map_err(version_error)
+}
 
-fn parse_version_line(line: &str) -> Option<NoteVersion> {
-    let mut parts = line.splitn(3, '\t');
-    let rev = parts.next()?.to_string();
-    let secs: u64 = parts.next()?.parse().ok()?;
-    let when = parts.next()?.to_string();
-    Some(NoteVersion {
-        rev,
-        committed_at: UNIX_EPOCH + Duration::from_secs(secs),
-        when,
-    })
+fn version_error(error: anyhow::Error) -> VersionTextError {
+    if error.is::<std::string::FromUtf8Error>() {
+        VersionTextError::NotText
+    } else {
+        VersionTextError::Failed(error.to_string())
+    }
 }
 
 /// The note's text as committed in `rev`.
 pub fn note_text_at(git: &Path, note: &Path, rev: &str) -> Result<String, VersionTextError> {
-    let (folder, name) = split_note(note).map_err(|err| VersionTextError::Failed(format!("{err:#}")))?;
-    // `rev:./name` is relative to the working directory, so it works below the repo root too.
-    // cat-file only takes an object name, so a name like `[a].md` is never read as a pathspec.
-    let mut object = OsString::from(format!("{rev}:./"));
-    object.push(name);
-    let out = run_git(git, folder, &[OsStr::new("cat-file"), OsStr::new("blob"), object.as_os_str()])
-        .map_err(|err| VersionTextError::Failed(format!("{err:#}")))?;
+    let (folder, name) =
+        split_note(note).map_err(|err| VersionTextError::Failed(format!("{err:#}")))?;
+    let out = run_git(
+        git,
+        folder,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .map_err(|err| VersionTextError::Failed(format!("{err:#}")))?;
     if !out.status.success() {
-        let raw = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(VersionTextError::Failed(format!("git cat-file failed: {raw}")));
+        return Err(VersionTextError::Failed("找不到指定版本".into()));
     }
-    String::from_utf8(out.stdout).map_err(|_| VersionTextError::NotText)
+    let id = String::from_utf8_lossy(&out.stdout);
+    let rev = id.trim();
+    // The history panel already has the original path. Callers with only a revision
+    // may need to look up a path that no longer exists under the current name.
+    let direct =
+        crate::timeline::blob(git, folder, rev, &Path::new(".").join(name)).map_err(version_error);
+    if matches!(direct, Err(VersionTextError::Failed(_))) {
+        if let Some(version) = versions(git, note, i32::MAX as usize)
+            .ok()
+            .and_then(|list| list.into_iter().find(|v| v.rev == rev))
+        {
+            return version_text(git, note, &version);
+        }
+    }
+    direct
 }
 
 /// Writes `text` next to `note` as `<name> (舊版 <when>).md`, adding 2, 3… when
@@ -152,18 +181,17 @@ pub fn save_as_new_note(note: &Path, when: &str, text: &str) -> Result<PathBuf> 
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "筆記".into());
     let label = when.replace(':', "");
+    let dir = crate::safe_files::directory(folder)?;
     for attempt in 1..=MAX_NAME_TRIES {
-        let suffix = if attempt == 1 { String::new() } else { format!(" {attempt}") };
-        let path = folder.join(format!("{stem} (舊版 {label}){suffix}.md"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(text.as_bytes()) {
-                    // A half-written copy would be picked up by the next backup.
-                    let _ = std::fs::remove_file(&path);
-                    return Err(err).with_context(|| format!("write {}", path.display()));
-                }
-                return Ok(path);
-            }
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!(" {attempt}")
+        };
+        let name = format!("{stem} (舊版 {label}){suffix}.md");
+        let path = folder.join(&name);
+        match crate::safe_files::create(&dir, &name, text) {
+            Ok(()) => return Ok(path),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err).with_context(|| format!("create {}", path.display())),
         }
@@ -179,7 +207,11 @@ mod tests {
 
     fn git(repo: &Path, args: &[&str]) {
         let out = run_git(Path::new("git"), repo, args).unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn new_repo(dir: &Path) {
@@ -199,7 +231,66 @@ mod tests {
             let out = run_git(Path::new("git"), repo, args).unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        (run(&["rev-parse", "HEAD"]), run(&["status", "--porcelain", "-uall"]))
+        (
+            run(&["rev-parse", "HEAD"]),
+            run(&["status", "--porcelain", "-uall"]),
+        )
+    }
+
+    #[test]
+    fn workbench_history_loads_past_fifty_versions() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        new_repo(root);
+        let mut child = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for i in 0..52 {
+            let body = format!("v{i}");
+            writeln!(
+                input,
+                "commit refs/heads/workbench\ncommitter Test <test@example.invalid> {} +0000\ndata 1\nx\nM 100644 inline note.md\ndata {}\n{body}\n",
+                1_700_000_000 + i,
+                body.len()
+            )
+            .unwrap();
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        git(root, &["checkout", "workbench"]);
+        let note = root.join("note.md");
+        let binary = Path::new("git");
+        assert_eq!(note_versions(binary, &note).unwrap().len(), 50);
+        let list = versions(binary, &note, 100).unwrap();
+        assert_eq!(list.len(), 52);
+        assert_eq!(version_text(binary, &note, &list[51]).unwrap(), "v0");
+    }
+
+    #[test]
+    fn workbench_rename_retains_history() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        new_repo(repo);
+        commit_text(repo, "原名.md", "First", "first");
+        git(repo, &["mv", "原名.md", "新名.md"]);
+        git(repo, &["commit", "-m", "rename"]);
+        commit_text(repo, "新名.md", "Second", "edit");
+        let versions = note_versions(Path::new("git"), &repo.join("新名.md")).unwrap();
+        assert_eq!(versions.len(), 3);
+        assert_eq!(
+            note_text_at(Path::new("git"), &repo.join("新名.md"), &versions[2].rev).unwrap(),
+            "First"
+        );
+        assert_eq!(
+            version_text(Path::new("git"), &repo.join("新名.md"), &versions[2]).unwrap(),
+            "First"
+        );
     }
 
     #[test]
@@ -216,12 +307,25 @@ mod tests {
         let note = repo.join("日記.md");
         let versions = note_versions(Path::new("git"), &note).unwrap();
         assert_eq!(versions.len(), 2, "only commits that touched this note");
-        assert_eq!(note_text_at(Path::new("git"), &note, &versions[0].rev).unwrap(), "two\n");
-        assert_eq!(note_text_at(Path::new("git"), &note, &versions[1].rev).unwrap(), "one\n");
+        assert_eq!(
+            note_text_at(Path::new("git"), &note, &versions[0].rev).unwrap(),
+            "two\n"
+        );
+        assert_eq!(
+            note_text_at(Path::new("git"), &note, &versions[1].rev).unwrap(),
+            "one\n"
+        );
         assert_eq!(versions[0].when.len(), "2026-11-10 15:30".len());
 
-        assert_eq!(index_and_head(repo), before, "reading history changes nothing");
-        assert_eq!(fs::read_to_string(&note).unwrap(), "unsaved draft on disk\n");
+        assert_eq!(
+            index_and_head(repo),
+            before,
+            "reading history changes nothing"
+        );
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            "unsaved draft on disk\n"
+        );
     }
 
     #[test]
@@ -232,7 +336,10 @@ mod tests {
         commit_text(dir.path(), "sub/a b.md", "deep\n", "c");
         let note = dir.path().join("sub/a b.md");
         let versions = note_versions(Path::new("git"), &note).unwrap();
-        assert_eq!(note_text_at(Path::new("git"), &note, &versions[0].rev).unwrap(), "deep\n");
+        assert_eq!(
+            note_text_at(Path::new("git"), &note, &versions[0].rev).unwrap(),
+            "deep\n"
+        );
     }
 
     #[test]
@@ -240,13 +347,23 @@ mod tests {
         let dir = tempdir().unwrap();
         let note = dir.path().join("a.md");
         fs::write(&note, "x").unwrap();
-        assert_eq!(note_versions(Path::new("git"), &note), Err(HistoryError::NoVersions));
+        assert_eq!(
+            note_versions(Path::new("git"), &note),
+            Err(HistoryError::NoVersions)
+        );
         new_repo(dir.path());
-        assert_eq!(note_versions(Path::new("git"), &note), Err(HistoryError::NoVersions));
+        assert_eq!(
+            note_versions(Path::new("git"), &note),
+            Err(HistoryError::NoVersions)
+        );
         fs::write(dir.path().join("b.md"), "y").unwrap();
         git(dir.path(), &["add", "b.md"]);
         git(dir.path(), &["commit", "-m", "c"]);
-        assert_eq!(note_versions(Path::new("git"), &note), Err(HistoryError::NoVersions), "a.md never committed");
+        assert_eq!(
+            note_versions(Path::new("git"), &note),
+            Err(HistoryError::NoVersions),
+            "a.md never committed"
+        );
     }
 
     #[test]
@@ -265,7 +382,10 @@ mod tests {
 
         let note = repo.join("a.md");
         let versions = note_versions(Path::new("git"), &note).unwrap();
-        assert_eq!(note_text_at(Path::new("git"), &note, &versions[0].rev).unwrap(), "resolved by hand\n");
+        assert_eq!(
+            note_text_at(Path::new("git"), &note, &versions[0].rev).unwrap(),
+            "resolved by hand\n"
+        );
         assert_eq!(versions.len(), 4, "merge, main, side, base");
     }
 
@@ -317,11 +437,18 @@ mod tests {
             .iter()
             .map(|v| note_text_at(Path::new("git"), &note, &v.rev).unwrap())
             .collect();
-        assert_eq!(texts, vec!["again\n", "first\n"], "no todo1.md, no empty deletion entry");
+        assert_eq!(
+            texts,
+            vec!["again\n", "first\n"],
+            "no todo1.md, no empty deletion entry"
+        );
 
         let colon = repo.join(":x.md");
         let versions = note_versions(Path::new("git"), &colon).unwrap();
-        assert_eq!(note_text_at(Path::new("git"), &colon, &versions[0].rev).unwrap(), "colon\n");
+        assert_eq!(
+            note_text_at(Path::new("git"), &colon, &versions[0].rev).unwrap(),
+            "colon\n"
+        );
     }
 
     #[test]
@@ -333,13 +460,38 @@ mod tests {
         let note = dir.path().join("a.md");
         // A missing object of the older commit: HEAD resolves, but git log fails.
         let first = String::from_utf8(
-            run_git(Path::new("git"), dir.path(), &["rev-parse", "HEAD~1"]).unwrap().stdout,
+            run_git(Path::new("git"), dir.path(), &["rev-parse", "HEAD~1"])
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         let first = first.trim();
-        fs::remove_file(dir.path().join(".git/objects").join(&first[..2]).join(&first[2..])).unwrap();
-        assert!(matches!(note_versions(Path::new("git"), &note), Err(HistoryError::Failed(_))));
-        let broken = note_text_at(Path::new("git"), &note, "0000000000000000000000000000000000000000");
+        fs::remove_file(
+            dir.path()
+                .join(".git/objects")
+                .join(&first[..2])
+                .join(&first[2..]),
+        )
+        .unwrap();
+        assert!(matches!(
+            note_versions(Path::new("git"), &note),
+            Err(HistoryError::Failed(_))
+        ));
+        let broken = note_text_at(
+            Path::new("git"),
+            &note,
+            "0000000000000000000000000000000000000000",
+        );
         assert!(matches!(broken, Err(VersionTextError::Failed(_))));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn workbench_symlink_parent_is_rejected() {
+        let d = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join("alias")).unwrap();
+        let file = d.path().join("alias/file.md");
+        assert!(save_as_new_note(&file, "2026", "content").is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

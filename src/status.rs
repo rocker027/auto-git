@@ -33,6 +33,20 @@ pub struct BackupState<'a> {
 }
 
 pub fn backup_status(state: &BackupState, now: SystemTime) -> StatusLine {
+    let pending = state.report.is_some_and(|report| {
+        state
+            .last_saved_at
+            .is_some_and(|saved| saved >= report.started_at)
+    });
+    backup_status_per_root(state, now, pending, 0)
+}
+
+pub(crate) fn backup_status_per_root(
+    state: &BackupState,
+    now: SystemTime,
+    pending: bool,
+    expected_roots: usize,
+) -> StatusLine {
     if state.editor_dirty {
         return line(Tone::Quiet, "✎ 編輯中");
     }
@@ -53,10 +67,7 @@ pub fn backup_status(state: &BackupState, now: SystemTime) -> StatusLine {
     if let Some(problem) = first_problem(report) {
         return problem;
     }
-    if state
-        .last_saved_at
-        .is_some_and(|saved| saved >= report.started_at)
-    {
+    if pending {
         if state.is_paused {
             return StatusLine {
                 tone: Tone::Quiet,
@@ -70,6 +81,17 @@ pub fn backup_status(state: &BackupState, now: SystemTime) -> StatusLine {
             detail: Some(
                 "下次自動備份時會建立版本。要馬上建立，請按「備份」分頁的「立即備份」。".into(),
             ),
+        };
+    }
+    if report.folders.len() < expected_roots {
+        return StatusLine {
+            tone: Tone::Quiet,
+            text: format!(
+                "已檢查 {}/{} 個資料夾",
+                report.folders.len(),
+                expected_roots
+            ),
+            detail: Some("部分資料夾尚未檢查，請到「備份」查看各自的排程。".into()),
         };
     }
     backed_up_line(report, now)
@@ -224,6 +246,7 @@ mod tests {
 
     fn report(results: Vec<(&str, FolderBackup)>, at: SystemTime) -> BackupReport {
         BackupReport {
+            checked_at: Default::default(),
             versions: Default::default(),
             started_at: at,
             finished_at: at,
@@ -245,6 +268,19 @@ mod tests {
             editor_dirty: false,
             last_saved_at: None,
         }
+    }
+
+    #[test]
+    fn partial_schedule_reports_errors_and_does_not_claim_full_success() {
+        let now = SystemTime::now();
+        let mut partial = report(vec![("/B", FolderBackup::Missing)], now);
+        let status = backup_status_per_root(&state(Some(&partial)), now, false, 2);
+        assert_eq!(status.tone, Tone::Problem);
+        assert!(status.detail.unwrap().contains("/B"));
+        partial.folders[0].1 = FolderBackup::Done(CommitOutcome::SkippedNoChanges);
+        let status = backup_status_per_root(&state(Some(&partial)), now, false, 2);
+        assert_eq!(status.tone, Tone::Quiet);
+        assert!(status.text.contains("1/2"));
     }
 
     #[test]

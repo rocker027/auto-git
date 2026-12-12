@@ -88,8 +88,14 @@ impl NoteSyncApp {
             self.open_error.clear();
             self.history.forget();
         }
+        self.scheduler.dirty_path(
+            self.editor
+                .as_ref()
+                .filter(|_| self.has_unsaved_note())
+                .map(|e| e.path.clone()),
+        );
         self.dirty_editor
-            .store(self.has_unsaved_note(), Ordering::Relaxed);
+            .store(self.has_unsaved_note(), Ordering::Release);
         can_leave
     }
 
@@ -395,7 +401,13 @@ mod tests {
         original.save().unwrap();
         let config = Arc::new(Mutex::new(AppConfig::load().unwrap()));
         let dirty = Arc::new(AtomicBool::new(false));
-        let scheduler = Scheduler::start(config.clone(), dirty.clone());
+        // Exercise the same guarded on-disk updates as the embedded app. The
+        // unowned scheduler deliberately keeps preferences in memory only.
+        use crate::note_owner::{NoteHost, NoteOwner, Ownership};
+        let Ownership::Acquired(owner) = NoteOwner::acquire(NoteHost::Harness).unwrap() else {
+            panic!("isolated test profile already owned");
+        };
+        let scheduler = Scheduler::start_owned(config.clone(), dirty.clone(), owner);
         scheduler.set_paused(true);
         let mut app = NoteSyncApp::embedded(config.clone(), dirty, scheduler);
         let ctx = egui::Context::default();

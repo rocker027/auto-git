@@ -3,7 +3,9 @@
 use super::{is_folder_open, NoteSyncApp, SEARCH_ID};
 use crate::controls;
 use crate::labels::{folder_label, hit_rows};
-use crate::notes::{self, FolderNotes};
+use crate::notes::{self, search::Query, FolderNotes};
+use std::sync::mpsc;
+type Matches = HashMap<PathBuf, Vec<usize>>;
 use crate::qmd_ops::SearchHit;
 use crate::status::{self, BackupState, StatusLine, Tone};
 use crate::tab_bar::Tab;
@@ -26,20 +28,33 @@ const SEARCH_MARGIN: Margin = Margin {
 #[derive(Default)]
 pub(super) struct SearchCache {
     recent: Vec<notes::Note>,
+    pinned: Vec<PathBuf>,
+    folded: HashSet<PathBuf>,
+    invalidated: bool,
     warnings: usize,
     details: String,
     query: Option<String>,
-    matches: HashMap<PathBuf, Vec<usize>>,
+    matches: Matches,
+    pending: Option<mpsc::Receiver<Matches>>,
+    outdated: bool,
 }
 
 impl SearchCache {
     pub(super) fn clear(&mut self) {
-        *self = Self::default();
+        self.invalidated = true;
     }
 
-    fn refresh(&mut self, query: &str, library: &[FolderNotes]) {
-        if self.query.is_none() {
-            self.recent = notes::recent_notes(library).into_iter().cloned().collect();
+    fn refresh(&mut self, query: &str, library: &[FolderNotes], pinned: &[PathBuf]) {
+        let rescan = std::mem::take(&mut self.invalidated) || self.query.is_none();
+        let changed = rescan || self.pinned != pinned || self.query.as_deref() != Some(query);
+        if rescan || self.pinned != pinned {
+            self.pinned = pinned.to_vec();
+            self.recent = notes::recent_unpinned(library, pinned)
+                .into_iter()
+                .cloned()
+                .collect();
+        }
+        if rescan {
             let warnings = library.iter().flat_map(|g| &g.notes).filter_map(|note| {
                 note.index_warning
                     .as_ref()
@@ -52,25 +67,46 @@ impl SearchCache {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        if self.query.as_deref() == Some(query) {
+        if changed {
+            if self.query.as_deref() != Some(query) {
+                self.folded.clear();
+            }
+            self.query = Some(query.to_owned());
+            self.matches.clear();
+            self.outdated = true;
+        }
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) if !self.outdated => self.matches = result,
+                Ok(_) => (),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => self.outdated = true,
+            }
+            self.pending = None;
+        }
+        if !std::mem::take(&mut self.outdated) {
             return;
         }
-        let words = notes::search_words(query);
-        self.matches = library
-            .iter()
-            .map(|group| {
-                (
-                    group.folder.clone(),
-                    group
-                        .notes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, note)| notes::matches(note, &words).then_some(index))
-                        .collect(),
-                )
-            })
-            .collect();
-        self.query = Some(query.to_owned());
+        let q = Query::parse(query);
+        if !query.is_empty()
+            && (library.iter().map(|g| g.notes.len()).sum::<usize>() > 128
+                || library
+                    .iter()
+                    .flat_map(|g| &g.notes)
+                    .map(|n| n.body.len())
+                    .sum::<usize>()
+                    > 1024 * 1024)
+        {
+            let snapshot = library.to_vec();
+            let pins = pinned.to_vec();
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(q.rank(&snapshot, &pins));
+            });
+        } else {
+            self.matches = q.rank(library, pinned);
+        }
     }
 }
 
@@ -93,9 +129,36 @@ struct ListActions {
 
 impl NoteSyncApp {
     pub(super) fn show_sidebar(&mut self, ui: &mut egui::Ui, line: &StatusLine) {
-        if ui.button("＋ 新增筆記").clicked() {
-            self.begin_new_note();
-        }
+        ui.horizontal(|ui| self.nav_buttons(ui));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("＋ 新增筆記").clicked() {
+                self.begin_new_note();
+            }
+            if ui.button("任務").on_hover_text("任務工作台").clicked() {
+                self.open_tasks();
+            }
+            ui.menu_button("搜尋收藏", |ui| {
+                let saved = self.config.lock().unwrap().saved_searches.clone();
+                let query = self.query.trim().to_owned();
+                if !query.is_empty() && !saved.contains(&query) && ui.button("收藏目前搜尋").clicked() {
+                    self.update_config(|c| c.saved_searches.push(query));
+                    ui.close_menu();
+                }
+                for item in saved {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(self.query == item, &item).clicked() {
+                            self.query = item.clone();
+                            ui.close_menu();
+                        }
+                        if ui.small_button("移除").clicked() {
+                            self.update_config(|c| c.saved_searches.retain(|q| q != &item));
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label("可組合 project:UED、type:verification、status:blocked、after:2026-12-01、is:pinned");
+            });
+        });
         self.show_search_field(ui);
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
@@ -124,19 +187,31 @@ impl NoteSyncApp {
             };
         }
         let folders = self.folders();
-        let report = self
-            .scheduler
-            .last_report()
-            .filter(|report| report.folders.iter().map(|(p, _)| p).eq(folders.iter()));
+        let report = self.scheduler.last_report().and_then(|mut report| {
+            // A paused folder might never have run. Keep other folders' errors
+            // visible, and discard results for roots removed since the last pass.
+            report.folders.retain(|(root, _)| folders.contains(root));
+            report.pushes.retain(|(root, _)| folders.contains(root));
+            report.versions.retain(|root, _| folders.contains(root));
+            report.last_commit_at = report.versions.values().copied().max();
+            (!report.folders.is_empty()).then_some(report)
+        });
+        let all_paused = !folders.is_empty() && {
+            let config = self.config.lock().unwrap();
+            folders.iter().all(|root| config.policy(root).paused)
+        };
         let state = BackupState {
             report: report.as_ref(),
             is_running: self.scheduler.is_running(),
             is_pushing: self.scheduler.is_pushing(),
-            is_paused: self.scheduler.is_paused(),
+            is_paused: self.scheduler.is_paused() || all_paused,
             editor_dirty: self.editor_dirty(),
-            last_saved_at: self.last_saved_at,
+            last_saved_at: None,
         };
-        status::backup_status(&state, SystemTime::now())
+        let pending = report
+            .as_ref()
+            .is_some_and(|r| r.has_pending_save(&self.last_saved));
+        status::backup_status_per_root(&state, SystemTime::now(), pending, folders.len())
     }
 
     pub(super) fn show_folder_error(&self, ui: &mut egui::Ui) {
@@ -152,29 +227,43 @@ impl NoteSyncApp {
         if was_focused && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.query.clear();
         }
-        self.extra.set_query(&self.query);
+        self.extra
+            .set_query(if Query::parse(&self.query).structured() {
+                ""
+            } else {
+                &self.query
+            });
     }
 
     fn show_note_list(&mut self, ui: &mut egui::Ui) {
         let query = self.query.trim().to_string();
         let filter = ListFilter {
             folders: self.folders(),
-            words: notes::search_words(&query),
+            words: Query::parse(&query).words,
             is_searching: !query.is_empty(),
         };
-        self.search_cache.refresh(&query, &self.library);
+        self.search_cache
+            .refresh(&query, &self.library, &self.config.lock().unwrap().pinned);
+        if self.search_cache.pending.is_some() {
+            ui.spinner();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        }
         let mut actions = ListActions::default();
         if !filter.is_searching {
-            let pins = self.config.lock().unwrap().pinned.clone();
+            let pins = &self.search_cache.pinned;
             if !pins.is_empty() {
                 section_label(ui, "釘選");
                 for path in pins {
-                    if self.note_row(ui, &path, &notes::note_title(&path), "釘選筆記", None) {
-                        actions.chosen = Some(path);
+                    if self.note_row(ui, path, &notes::note_title(path), "釘選筆記", None) {
+                        actions.chosen = Some(path.clone());
                     }
                 }
             }
-            self.show_recent(ui, &mut actions);
+            if !self.search_cache.recent.is_empty() || pins.is_empty() {
+                self.show_recent(ui, &mut actions);
+            }
         }
         for group in &self.library {
             self.show_folder(ui, group, &filter, &mut actions);
@@ -195,12 +284,18 @@ impl NoteSyncApp {
                 self.rescan();
             }
         }
-        if self
-            .library
-            .iter()
-            .any(|g| g.notes.len() >= notes::MAX_NOTES_PER_FOLDER)
-        {
-            ui.label("每個資料夾最多列出 5,000 則，結果可能不完整。");
+        if self.library.iter().any(|g| g.notes.len() >= self.page_size) {
+            ui.label(format!(
+                "目前每個資料夾最多索引 {} 則，結果可能不完整。",
+                self.page_size
+            ));
+            if ui
+                .add_enabled(self.scan.is_none(), egui::Button::new("再載入 5,000 則"))
+                .clicked()
+            {
+                self.page_size = self.page_size.saturating_add(notes::MAX_NOTES_PER_FOLDER);
+                self.rescan();
+            }
         }
         self.apply_list_actions(actions);
     }
@@ -243,12 +338,13 @@ impl NoteSyncApp {
             return;
         }
         actions.shown += matching.len();
-        let is_open = is_folder_open(&self.expanded, &group.folder, filter.is_searching);
+        let is_open = is_folder_open(&self.expanded, &group.folder, filter.is_searching)
+            && !self.search_cache.folded.contains(&group.folder);
         ui.add_space(4.0);
         ui.separator();
         show_folder_header(ui, group, filter, is_open, actions);
         if is_open {
-            let row_height = widgets::note_row_height(ui);
+            let row_height = widgets::note_row_size(ui, filter.is_searching).y;
             let height = matching.len() as f32 * (row_height + ui.spacing().item_spacing.y);
             let start_y = ui.cursor().min.y;
             let clip = ui.clip_rect();
@@ -259,12 +355,7 @@ impl NoteSyncApp {
             ui.add_space(first as f32 * stride);
             for &index in &matching[first..last] {
                 let note = &group.notes[index];
-                let meta = if filter.is_searching {
-                    notes::snippet(note, &filter.words)
-                } else {
-                    note.folder_label.clone()
-                };
-                if self.note_row(ui, &note.path, &note.title, &meta, note.modified) {
+                if self.folder_note_row(ui, note, filter) {
                     actions.chosen = Some(note.path.clone());
                 }
             }
@@ -273,6 +364,42 @@ impl NoteSyncApp {
                 ui.add_space(height - consumed);
             }
         }
+    }
+
+    fn folder_note_row(&self, ui: &mut egui::Ui, note: &notes::Note, filter: &ListFilter) -> bool {
+        let open = self.editor.as_ref().filter(|e| e.path == note.path);
+        let featured = !filter.is_searching
+            && open.is_some()
+            && (self.search_cache.pinned.contains(&note.path)
+                || self.recent_open
+                    && self
+                        .search_cache
+                        .recent
+                        .iter()
+                        .any(|recent| recent.path == note.path));
+        let title = if open.is_some_and(|editor| editor.is_dirty()) {
+            format!("● {}", note.title)
+        } else {
+            note.title.clone()
+        };
+        let excerpt = filter
+            .is_searching
+            .then(|| notes::snippet(note, &filter.words));
+        let meta = if filter.is_searching {
+            note.folder_label.clone()
+        } else {
+            row_meta(&note.folder_label, note.modified)
+        };
+        let row = widgets::note_row_with_excerpt(
+            ui,
+            &title,
+            &meta,
+            excerpt.as_deref(),
+            open.is_some() && !featured,
+            &filter.words,
+        );
+        widgets::note_context_menu(&row, &note.path);
+        row.on_hover_text(note.path.display().to_string()).clicked()
     }
 
     /// Returns true when clicked.
@@ -289,10 +416,7 @@ impl NoteSyncApp {
             Some(editor) if editor.is_dirty() => format!("● {title}"),
             _ => title.to_string(),
         };
-        let age = modified
-            .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .map(status::time_ago);
-        let meta = age.map_or_else(|| folder.to_owned(), |age| format!("{folder} · {age}"));
+        let meta = row_meta(folder, modified);
         let row = widgets::note_row_highlighted(
             ui,
             &title,
@@ -354,8 +478,13 @@ impl NoteSyncApp {
 
     fn apply_list_actions(&mut self, actions: ListActions) {
         if let Some(folder) = actions.toggled {
-            if !self.expanded.remove(&folder) {
-                self.expanded.insert(folder);
+            let toggles = if self.query.trim().is_empty() {
+                &mut self.expanded
+            } else {
+                &mut self.search_cache.folded
+            };
+            if !toggles.remove(&folder) {
+                toggles.insert(folder);
             }
         }
         if let Some(path) = actions.chosen {
@@ -368,6 +497,13 @@ impl NoteSyncApp {
             self.pick_and_add_folder();
         }
     }
+}
+
+fn row_meta(folder: &str, modified: Option<SystemTime>) -> String {
+    let age = modified
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+        .map(status::time_ago);
+    age.map_or_else(|| folder.to_owned(), |age| format!("{folder} · {age}"))
 }
 
 fn visible_note_range(
@@ -392,7 +528,7 @@ fn show_folder_header(
     actions: &mut ListActions,
 ) {
     let header = widgets::folder_header(ui, &folder_label(&group.folder, &filter.folders), is_open);
-    if header.clicked() && !filter.is_searching {
+    if header.clicked() {
         actions.toggled = Some(group.folder.clone());
     }
     header.context_menu(|ui| {
@@ -477,6 +613,121 @@ fn caption_row(ui: &mut egui::Ui, add_text: impl FnOnce(&mut egui::Ui) -> egui::
 mod tests {
     use super::*;
 
+    fn sidebar_frame(
+        app: &mut NoteSyncApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(NARROW, 680.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new())
+                .show(ctx, |ui| {
+                    app.show_note_list(ui);
+                });
+        })
+    }
+
+    fn painted_lines(frame: &egui::FullOutput) -> Vec<String> {
+        frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if s.clip_rect.intersects(t.visual_bounding_rect()) => Some(
+                    t.galley
+                        .rows
+                        .iter()
+                        .flat_map(|row| row.glyphs.iter().map(|g| g.chr))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_shows_five_distinct_sources_and_matches_and_collapses_temporarily() {
+        use crate::app_ui::{AppConfig, Scheduler};
+        use std::sync::{atomic::AtomicBool, Arc, Mutex};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("筆記");
+        let mut pins = vec![];
+        for index in 1..=5 {
+            let folder = root.join(format!("AISDLC-2026-1212-審查第{index}組"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("verification.md");
+            std::fs::write(
+                &path,
+                format!("{}驗收文件第{index}組", "很長的文字".repeat(8)),
+            )
+            .unwrap();
+            pins.push(path);
+        }
+        let config = Arc::new(Mutex::new(AppConfig {
+            folders: vec![root.clone()],
+            pinned: pins[..1].to_vec(),
+            ..Default::default()
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let scheduler = Scheduler::start(config.clone(), dirty.clone());
+        scheduler.set_paused(true);
+        let mut app = NoteSyncApp::embedded(config, dirty, scheduler);
+        app.library = notes::scan(std::slice::from_ref(&root));
+        app.query = "驗收文件".into();
+        let ctx = egui::Context::default();
+        crate::desktop_shell::install_cjk_fallback(&ctx);
+        crate::theme::apply_style(&ctx);
+        let frame = sidebar_frame(&mut app, &ctx, vec![]);
+        let lines = painted_lines(&frame);
+        for i in 1..=5 {
+            assert!(
+                lines.iter().any(|s| s.contains(&format!("審查第{i}組"))),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(lines.iter().filter(|s| s.contains("驗收文件")).count(), 5);
+        let pos = crate::app_ui::hub_tests::text_position(&frame, "筆記").unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        sidebar_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+        );
+        let folded = painted_lines(&sidebar_frame(&mut app, &ctx, vec![]));
+        assert!(!folded
+            .iter()
+            .any(|s| s.contains("verification") || s.contains("沒有符合")));
+        app.query = "驗收".into();
+        assert!(painted_lines(&sidebar_frame(&mut app, &ctx, vec![]))
+            .iter()
+            .any(|s| s.contains("verification")));
+        app.query.clear();
+        sidebar_frame(&mut app, &ctx, vec![]);
+        assert!(!app.expanded.contains(&root));
+        assert_eq!(app.search_cache.recent.len(), 4);
+        assert!(!app
+            .search_cache
+            .recent
+            .iter()
+            .any(|note| note.path == pins[0]));
+        app.config.lock().unwrap().pinned.clear();
+        sidebar_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.search_cache.recent.len(), 5);
+        app.finish_embedded();
+    }
+
     #[test]
     fn long_lists_only_render_the_visible_rows() {
         let clip = egui::Rect::from_min_max(egui::pos2(0.0, 600.0), egui::pos2(196.0, 1020.0));
@@ -486,19 +737,43 @@ mod tests {
     }
 
     #[test]
+    fn workbench_background_search_drops_stale_library_and_query() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.md"), "old").unwrap();
+        let mut groups = notes::scan(&[dir.path().to_owned()]);
+        let sample = groups[0].notes[0].clone();
+        groups[0].notes.resize(180, sample);
+        let mut cache = SearchCache::default();
+        cache.refresh("old", &groups, &[]);
+        assert!(cache.pending.is_some());
+        groups[0].notes[7].title = "New".into();
+        cache.clear();
+        let stop = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cache.refresh("new", &groups, &[]);
+            if cache.pending.is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < stop);
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.matches[dir.path()], vec![7]);
+    }
+
+    #[test]
     fn search_cache_reuses_query_until_the_library_is_invalidated() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("one.md"), "needle").unwrap();
         let roots = [dir.path().to_path_buf()];
         let mut cache = SearchCache::default();
-        cache.refresh("needle", &notes::scan(&roots));
+        cache.refresh("needle", &notes::scan(&roots), &[]);
         assert_eq!(cache.matches[dir.path()].len(), 1);
         std::fs::write(dir.path().join("one.md"), "gone").unwrap();
         let updated = notes::scan(&roots);
-        cache.refresh("needle", &updated);
+        cache.refresh("needle", &updated, &[]);
         assert_eq!(cache.matches[dir.path()].len(), 1);
         cache.clear();
-        cache.refresh("needle", &updated);
+        cache.refresh("needle", &updated, &[]);
         assert!(cache.matches[dir.path()].is_empty());
     }
 

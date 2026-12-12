@@ -88,6 +88,260 @@ fn wait_for<T>(description: &str, mut condition: impl FnMut() -> Option<T>) -> T
     }
 }
 
+fn workbench_app(root: &Path) -> NoteSyncApp {
+    let config = Arc::new(Mutex::new(AppConfig {
+        folders: vec![root.to_owned()],
+        ..Default::default()
+    }));
+    let dirty = Arc::new(AtomicBool::new(false));
+    let scheduler = Scheduler::start(config.clone(), dirty.clone());
+    scheduler.set_paused(true);
+    NoteSyncApp::embedded(config, dirty, scheduler)
+}
+
+fn shortcut(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn workbench_palette_finds_an_indexed_task_and_weekly_report_respects_dates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let today = chrono::Local::now().date_naive().to_string();
+    for (key, date) in [("today", today.as_str()), ("old", "2000-01-01")] {
+        let folder = root
+            .join("example/initiatives")
+            .join(format!("AISDLC-{key}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("plan.md"),format!("---\nschema_version: 3\nkind: \"plan\"\nproject_id: \"example\"\nartifact_id: \"AISDLC-{key}\"\nstatus: \"in-progress\"\nowner: \"Codex\"\nwork_date: \"{date}\"\n---\n# Plan — 跨專案工作 {key}")).unwrap();
+    }
+    let mut app = workbench_app(&root);
+    let ctx = egui::Context::default();
+    wait_for("task scan", || {
+        app.poll_library();
+        (app.task_index.len() == 2).then_some(())
+    });
+    app.open_tasks();
+    frame(&mut app, &ctx, vec![]);
+    let panel = frame(&mut app, &ctx, vec![]);
+    let pos = text_position(&panel, "複製週報素材").expect("weekly report control");
+    let output = click(&mut app, &ctx, pos);
+    let copied = output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        })
+        .expect("report was copied");
+    assert!(copied.contains("AISDLC-today") && !copied.contains("AISDLC-old"));
+    frame(
+        &mut app,
+        &ctx,
+        vec![shortcut(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(
+        &mut app,
+        &ctx,
+        vec![shortcut(egui::Key::K, egui::Modifiers::COMMAND)],
+    );
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text("AISDLC-today".into())],
+    );
+    frame(
+        &mut app,
+        &ctx,
+        vec![shortcut(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    let path = root.join("example/initiatives/AISDLC-today/plan.md");
+    assert_eq!(app.editor.as_ref().map(|e| &e.path), Some(&path));
+    app.finish_embedded();
+}
+
+#[test]
+fn workbench_scoped_enable_requires_review_and_rechecks_folder_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    init_repo(&root);
+    let mut app = workbench_app(&root);
+    app.config.lock().unwrap().notes_only.push(root.clone());
+    app.set_auto_push(true);
+    assert!(app.push_enable.is_some());
+    assert!(!app.config.lock().unwrap().auto_push);
+    let ctx = egui::Context::default();
+    let button = wait_for("scope review", || {
+        text_position(&frame(&mut app, &ctx, vec![]), "開啟自動推送")
+    });
+    wait_for("local upstream check", || {
+        text_position(&frame(&mut app, &ctx, vec![]), "尚未設定上游，僅備份到本機")
+    });
+    app.config.lock().unwrap().notes_only.clear();
+    let output = frame(&mut app, &ctx, vec![]);
+    let button = text_position(&output, "開啟自動推送").unwrap_or(button);
+    click(&mut app, &ctx, button);
+    assert!(app.push_enable.is_none());
+    assert!(!app.config.lock().unwrap().auto_push);
+    assert!(app.folder_error.contains("已變更"));
+    app.set_auto_push(true);
+    assert!(app.push_enable.is_none());
+    assert!(app.config.lock().unwrap().auto_push);
+    app.finish_embedded();
+}
+
+#[test]
+fn workbench_quick_capture_is_explicit_and_preserves_a_draft() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut app = workbench_app(&root);
+    let ctx = egui::Context::default();
+    let quick = || {
+        shortcut(
+            egui::Key::N,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        )
+    };
+    frame(&mut app, &ctx, vec![quick()]);
+    frame(&mut app, &ctx, vec![egui::Event::Text("明天看報告".into())]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![shortcut(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!app.document.modal_open());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert_eq!(app.commands.quick_text, "明天看報告");
+    frame(&mut app, &ctx, vec![quick()]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![shortcut(egui::Key::Enter, egui::Modifiers::COMMAND)],
+    );
+    assert!(!app.document.modal_open());
+    let editor = app.editor.as_ref().unwrap();
+    assert!(editor.path.starts_with(&root));
+    assert_eq!(fs::read_to_string(&editor.path).unwrap(), "明天看報告");
+    assert!(app.commands.quick_text.is_empty());
+    app.finish_embedded();
+}
+
+#[test]
+fn workbench_travel_saves_or_stays_and_heading_uses_character_offsets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let a = root.join("甲.md");
+    let b = root.join("乙.md");
+    fs::write(&a, "## 標題\n筆記\n# 次標題").unwrap();
+    fs::write(&b, "B").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = workbench_app(&root);
+    app.request_open_in_mode(a.clone(), ViewMode::Edit);
+    let id = Id::new(("note-editor", &a));
+    crate::editor_view::jump_to(&ctx, id, 9);
+    frame(&mut app, &ctx, vec![]);
+    let state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
+    assert_eq!(state.cursor.char_range().unwrap().primary.index, 9);
+    app.request_open(b.clone());
+    let editor = app.editor.as_mut().unwrap();
+    editor.text.push('2');
+    editor.mark_edited(Instant::now());
+    app.travel(-1);
+    assert_eq!(app.editor.as_ref().unwrap().path, a);
+    assert_eq!(app.mode, ViewMode::Edit);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "B2");
+    let editor = app.editor.as_mut().unwrap();
+    editor.text.push('!');
+    editor.mark_edited(Instant::now());
+    fs::write(&a, "外部改寫").unwrap();
+    app.travel(1);
+    assert!(app.pending.is_some());
+    app.resolve_pending(Choice::Cancel, &ctx);
+    assert_eq!(app.editor.as_ref().unwrap().path, a);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "外部改寫");
+    app.travel(1);
+    app.resolve_pending(Choice::Discard, &ctx);
+    assert_eq!(app.editor.as_ref().unwrap().path, b);
+    frame(
+        &mut app,
+        &ctx,
+        vec![shortcut(egui::Key::K, egui::Modifiers::COMMAND)],
+    );
+    assert!(text_position(&frame(&mut app, &ctx, vec![]), "快速指令").is_some());
+    app.finish_embedded();
+}
+
+#[test]
+fn new_note_return_protects_duplicates_and_waits_for_ime_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let original = root.join("讀書計畫.md");
+    fs::write(&original, "original").unwrap();
+    let config = Arc::new(Mutex::new(AppConfig {
+        folders: vec![root.clone()],
+        ..Default::default()
+    }));
+    let dirty = Arc::new(AtomicBool::new(false));
+    let scheduler = Scheduler::start(config.clone(), dirty.clone());
+    scheduler.set_paused(true);
+    let mut app = NoteSyncApp::embedded(config, dirty, scheduler);
+    let ctx = egui::Context::default();
+    let enter = || egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    app.begin_new_note();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![egui::Event::Text("讀書計畫".into())]);
+    frame(&mut app, &ctx, vec![enter()]);
+    let warning = "已有同名檔案，請換個名稱。";
+    assert!(text_position(&frame(&mut app, &ctx, vec![]), warning).is_some());
+    let edited = frame(&mut app, &ctx, vec![egui::Event::Text("新".into())]);
+    assert!(text_position(&edited, warning).is_none());
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("ㄅ".into())),
+        ],
+    );
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("版".into())),
+            enter(),
+        ],
+    );
+    assert!(app.document.modal_open());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Ime(egui::ImeEvent::Disabled)],
+    );
+    frame(&mut app, &ctx, vec![enter()]);
+    assert!(!app.document.modal_open());
+    assert_eq!(
+        app.editor.as_ref().unwrap().path,
+        root.join("讀書計畫新版.md")
+    );
+    assert!(root.join("讀書計畫新版.md").is_file());
+    assert_eq!(fs::read_to_string(original).unwrap(), "original");
+    app.finish_embedded();
+}
+
 #[test]
 fn new_note_shortcut_split_view_conflict_copy_and_restore() {
     let temp = tempfile::tempdir().unwrap();

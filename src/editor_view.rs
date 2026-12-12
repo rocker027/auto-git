@@ -174,21 +174,47 @@ pub fn toggled_mode(mode: ViewMode) -> ViewMode {
 }
 
 /// The note text editor; records edits for autosave inside a centered reading column.
+pub(crate) fn jump_to(ctx: &egui::Context, id: Id, at: usize) {
+    ctx.data_mut(|d| d.insert_temp(id.with("outline"), at));
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 pub fn show_text_editor(ui: &mut egui::Ui, editor: &mut OpenNote, editor_id: Id) {
     track_composing(ui, editor);
+    let jump = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<usize>(editor_id.with("outline")))
+        .map(egui::text::CCursor::new);
+    if let Some(cursor) = jump {
+        let mut state =
+            egui::text_edit::TextEditState::load(ui.ctx(), editor_id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+        state.store(ui.ctx(), editor_id);
+    }
     let min_height = ui.available_height().max(180.0);
     let edited: egui::Response = egui::ScrollArea::vertical()
+        .id_salt(editor_id)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             theme::centered_column(ui, DOC_MAX_WIDTH, |ui| {
-                ui.add_sized(
-                    vec2(ui.available_width(), min_height),
-                    egui::TextEdit::multiline(&mut editor.text)
-                        .id(editor_id)
-                        .lock_focus(true)
-                        .frame(false)
-                        .font(egui::FontId::proportional(15.5)),
-                )
+                let output = egui::TextEdit::multiline(&mut editor.text)
+                    .desired_width(ui.available_width())
+                    .min_size(vec2(ui.available_width(), min_height))
+                    .id(editor_id)
+                    .lock_focus(true)
+                    .frame(false)
+                    .font(egui::FontId::proportional(15.5))
+                    .show(ui);
+                if let Some(cursor) = jump {
+                    let rect = output
+                        .galley
+                        .pos_from_cursor(&output.galley.from_ccursor(cursor))
+                        .translate(output.galley_pos.to_vec2());
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                }
+                output.response
             })
         })
         .inner;
@@ -245,6 +271,12 @@ fn show_markdown(
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.spacing_mut().interact_size.y = PREVIEW_ROW_HEIGHT;
+    // CommonMark's table grid inherits the minimum column width from this spacing.
+    let em = egui::TextStyle::Body.resolve(ui.style()).size;
+    ui.spacing_mut().interact_size.x = (width / 4.0).clamp(4.0 * em, 5.0 * em);
+    // Grid paints stripes to the last column's minimum width, past the
+    // CommonMark frame when its last cell is short. Keep the table outline.
+    ui.visuals_mut().faint_bg_color = egui::Color32::TRANSPARENT;
     ui.style_mut().text_styles.insert(
         egui::TextStyle::Heading,
         egui::FontId::proportional(PREVIEW_HEADING_SIZE),
@@ -425,6 +457,37 @@ mod tests {
             });
         }
         height
+    }
+
+    #[test]
+    fn preview_keeps_short_table_cells_together_with_room_to_spare() {
+        let ctx = egui::Context::default();
+        crate::desktop_shell::install_cjk_fallback(&ctx);
+        crate::theme::apply_style(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let table = "| 項目 | 負責人 | 期限 |\n|---|---|---|\n| 首頁 | 產品組 | 12/16 |\n";
+        let mut cells = vec![];
+        for _ in 0..3 {
+            let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    show_preview(ui, table, &mut cache);
+                });
+            });
+            cells = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if matches!(t.galley.text(), "負責人" | "產品組" | "12/16") =>
+                    {
+                        Some(t.galley.rows.len())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        assert_eq!(cells, [1, 1, 1]);
     }
 
     #[test]

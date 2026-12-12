@@ -1,7 +1,10 @@
+mod alerts;
+mod dispatch;
 use crate::config::AppConfig;
 use crate::git_ops::{self, CommitOutcome};
 use crate::git_push::{self, PushOutcome, PUSH_TIMEOUT};
 use crate::note_owner::NoteOwner;
+use dispatch::{live_push, merge_reports, run_loop};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +29,8 @@ pub enum FolderPush {
 /// Result of the latest backup run over every watched folder.
 #[derive(Debug, Clone)]
 pub struct BackupReport {
+    /// The start of the latest local pass for each root, including retained results.
+    pub checked_at: std::collections::HashMap<PathBuf, SystemTime>,
     pub versions: std::collections::HashMap<PathBuf, SystemTime>,
     /// A save after this moment may not be in the run's commits.
     pub started_at: SystemTime,
@@ -37,10 +42,29 @@ pub struct BackupReport {
     pub pushes: Vec<(PathBuf, FolderPush)>,
 }
 
+impl BackupReport {
+    pub fn checked(&self, root: &Path) -> SystemTime {
+        self.checked_at
+            .get(root)
+            .copied()
+            .unwrap_or(self.started_at)
+    }
+    pub(crate) fn has_pending_save(
+        &self,
+        saved: &std::collections::HashMap<PathBuf, SystemTime>,
+    ) -> bool {
+        self.folders
+            .iter()
+            .any(|(root, _)| saved.get(root).is_some_and(|t| *t >= self.checked(root)))
+    }
+}
+
 #[derive(Default)]
 struct SchedulerState {
     failed_targets: std::collections::HashMap<PathBuf, git_push::PushTarget>,
-    retry_push: Option<(PathBuf, SystemTime)>,
+    retry_push: Option<(PathBuf, SystemTime, Option<git_push::PushTarget>)>,
+    dirty_path: Option<PathBuf>,
+    pushing: std::collections::HashSet<PathBuf>,
     report: Option<BackupReport>,
     blocker: Option<String>,
     is_running: bool,
@@ -122,6 +146,31 @@ impl Scheduler {
         }
     }
 
+    pub(crate) fn uses_profile(&self) -> bool {
+        self.shared_profile
+    }
+    pub(crate) fn dirty_path(&self, path: Option<PathBuf>) {
+        self.state.lock().unwrap().dirty_path = path;
+    }
+    pub(crate) fn failed_target(&self, path: &Path) -> Option<git_push::PushTarget> {
+        self.state.lock().ok()?.failed_targets.get(path).cloned()
+    }
+    pub(crate) fn approve_push(
+        &self,
+        folder: &Path,
+        started_at: SystemTime,
+        reviewed: git_push::PushTarget,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            if !st.is_running
+                && !st.is_pushing
+                && st.retry_push.is_none()
+                && st.failed_targets.get(folder) == Some(&reviewed)
+            {
+                st.retry_push = Some((folder.to_owned(), started_at, Some(reviewed)));
+            }
+        }
+    }
     pub fn set_paused(&self, paused: bool) {
         self.pause.store(paused, Ordering::Relaxed);
     }
@@ -139,7 +188,7 @@ impl Scheduler {
     pub(crate) fn retry_push(&self, folder: &Path, started_at: SystemTime) {
         if let Ok(mut state) = self.state.lock() {
             if !state.is_running && !state.is_pushing && state.retry_push.is_none() {
-                state.retry_push = Some((folder.to_owned(), started_at));
+                state.retry_push = Some((folder.to_owned(), started_at, None));
             }
         }
     }
@@ -189,83 +238,17 @@ impl Drop for Scheduler {
     }
 }
 
-fn run_loop(shared: Shared) {
-    let mut last_attempt: Option<Instant> = None;
-    let mut retry_blocked = false;
-    while !shared.stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(500));
-        if shared.stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if shared.dirty_editor.load(Ordering::Relaxed) {
-            continue;
-        }
-        let retry = shared
-            .state
-            .lock()
-            .ok()
-            .and_then(|mut st| st.retry_push.take());
-        if let Some((folder, started_at)) = retry {
-            retry_failed_push(&shared, folder, started_at);
-            continue;
-        }
-        // swap, not load + store: a request that lands mid-run must survive for the next turn.
-        let wanted_now = shared.run_now.swap(false, Ordering::Relaxed);
-        if shared.pause.load(Ordering::Relaxed) && !wanted_now {
-            continue;
-        }
-        let Ok(mut config) = shared.config.lock() else {
-            break;
-        };
-        let interval = if retry_blocked {
-            Duration::from_secs(5)
-        } else {
-            config.check_interval()
-        };
-        if !wanted_now && last_attempt.is_some_and(|last| last.elapsed() < interval) {
-            continue;
-        }
-        if shared.owner.is_some() {
-            // An older standalone app may have opened or changed settings between runs.
-            match NoteOwner::check_legacy().and_then(|()| AppConfig::load()) {
-                Ok(latest) => *config = latest,
-                Err(err) => {
-                    last_attempt = Some(Instant::now());
-                    retry_blocked = true;
-                    if let Ok(mut state) = shared.state.lock() {
-                        state.blocker = Some(format!("{err:#}"));
-                    }
-                    continue;
-                }
-            }
-        }
-        let settings = RunSettings {
-            shared_profile: shared.owner.is_some(),
-            folders: config.folders.clone(),
-            notes_only: config.notes_only.clone(),
-            git: config.git_path.clone(),
-            skip_if_staged: config.skip_if_staged,
-            auto_push: config.auto_push,
-        };
-        drop(config);
-        if shared.stop.load(Ordering::Relaxed) || shared.dirty_editor.load(Ordering::Relaxed) {
-            shared.run_now.fetch_or(wanted_now, Ordering::Relaxed);
-            continue;
-        }
-        last_attempt = Some(Instant::now());
-        retry_blocked = false;
-        run_backup(&shared.state, &settings, &|folder| {
-            (shared.owner.is_none() || NoteOwner::check_legacy().is_ok())
-                && is_push_wanted(&shared.config, folder)
-        });
-    }
-}
-
-fn retry_failed_push(shared: &Shared, folder: PathBuf, started_at: SystemTime) {
+fn retry_failed_push(
+    shared: &Shared,
+    folder: PathBuf,
+    started_at: SystemTime,
+    approved: Option<git_push::PushTarget>,
+) {
     let Ok(config) = shared.config.lock() else {
         return;
     };
-    if !config.auto_push || !config.folders.contains(&folder) {
+    let scoped = config.notes_only.contains(&folder);
+    if !config.may_push(&folder) {
         return;
     }
     let git = config.git_path.clone();
@@ -278,7 +261,7 @@ fn retry_failed_push(shared: &Shared, folder: PathBuf, started_at: SystemTime) {
             return;
         };
         if state.blocker.is_some()
-            || report.started_at != started_at
+            || report.checked(&folder) != started_at
             || !report
                 .pushes
                 .iter()
@@ -286,12 +269,15 @@ fn retry_failed_push(shared: &Shared, folder: PathBuf, started_at: SystemTime) {
         {
             return;
         }
+        state.pushing.insert(folder.clone());
         state.is_pushing = true;
         state.failed_targets.get(&folder).cloned()
     };
     let result = git_push::guarded_push(&git, &folder, PUSH_TIMEOUT, |target| {
         let path = &folder;
         expected.as_ref() == Some(target)
+            && (!scoped || target.outside.is_empty() || approved.as_ref() == Some(target))
+            && live_push(shared, path, &git, scoped)
             && !shared.stop.load(Ordering::Relaxed)
             && (shared.owner.is_none()
                 || (NoteOwner::check_legacy().is_ok()
@@ -305,7 +291,8 @@ fn retry_failed_push(shared: &Shared, folder: PathBuf, started_at: SystemTime) {
             && is_push_wanted(&shared.config, path)
     });
     if let Ok(mut state) = shared.state.lock() {
-        state.is_pushing = false;
+        state.pushing.remove(&folder);
+        state.is_pushing = !state.pushing.is_empty();
         if let Some(report) = state.report.as_mut() {
             if let Some((_, push)) = report.pushes.iter_mut().find(|(p, _)| p == &folder) {
                 *push = match result {
@@ -322,17 +309,37 @@ fn retry_failed_push(shared: &Shared, folder: PathBuf, started_at: SystemTime) {
 fn is_push_wanted(config: &Mutex<AppConfig>, folder: &Path) -> bool {
     config
         .lock()
-        .map(|cfg| cfg.auto_push && cfg.folders.iter().any(|watched| watched == folder))
+        .map(|cfg| cfg.may_push(folder))
         .unwrap_or(false)
 }
 
 /// Commits first and publishes that result, then pushes. The push can take
 /// long, and a note may be saved again while it runs.
+#[cfg(test)]
 fn run_backup(
     state: &Mutex<SchedulerState>,
     settings: &RunSettings,
     is_push_wanted: &dyn Fn(&Path) -> bool,
 ) {
+    let to_push = begin_backup(state, settings, &settings.folders);
+    let mut failed = Default::default();
+    let pushes = push_and_track(
+        &settings.git,
+        &to_push,
+        PUSH_TIMEOUT,
+        is_push_wanted,
+        &mut failed,
+        &settings.notes_only,
+        &|_| true,
+    );
+    finish_push(state, pushes, failed, &to_push);
+}
+
+fn begin_backup(
+    state: &Mutex<SchedulerState>,
+    settings: &RunSettings,
+    roots: &[PathBuf],
+) -> Vec<PathBuf> {
     set_running(state, true);
     let report = scoped_backups(
         &settings.git,
@@ -352,28 +359,30 @@ fn run_backup(
         Vec::new()
     };
     if let Ok(mut st) = state.lock() {
-        st.failed_targets.clear();
-        st.report = Some(report);
+        st.failed_targets
+            .retain(|p, _| roots.contains(p) && !settings.folders.contains(p));
+        st.report = Some(merge_reports(report, st.report.take(), roots));
         st.is_running = false;
-        st.is_pushing = !to_push.is_empty();
+        st.pushing.extend(to_push.iter().cloned());
+        st.is_pushing = !st.pushing.is_empty();
     }
-    if to_push.is_empty() {
-        return;
-    }
-    let mut failed_targets = std::collections::HashMap::new();
-    let pushes = push_and_track(
-        &settings.git,
-        &to_push,
-        PUSH_TIMEOUT,
-        is_push_wanted,
-        &mut failed_targets,
-    );
+    to_push
+}
+
+fn finish_push(
+    state: &Mutex<SchedulerState>,
+    pushes: Vec<(PathBuf, FolderPush)>,
+    failed: std::collections::HashMap<PathBuf, git_push::PushTarget>,
+    done: &[PathBuf],
+) {
     if let Ok(mut st) = state.lock() {
-        st.failed_targets = failed_targets;
+        st.failed_targets.extend(failed);
         if let Some(report) = st.report.as_mut() {
-            report.pushes = pushes;
+            report.pushes.retain(|(p, _)| !done.contains(p));
+            report.pushes.extend(pushes);
         }
-        st.is_pushing = false;
+        st.pushing.retain(|p| !done.contains(p));
+        st.is_pushing = !st.pushing.is_empty();
     }
 }
 
@@ -428,6 +437,10 @@ fn scoped_backups(
         .collect();
     let last_commit_at = versions.values().copied().max();
     BackupReport {
+        checked_at: folders
+            .iter()
+            .map(|root| (root.clone(), started_at))
+            .collect(),
         versions,
         started_at,
         finished_at: SystemTime::now(),
@@ -467,6 +480,8 @@ pub fn push_folders(
         timeout,
         is_push_wanted,
         &mut Default::default(),
+        &[],
+        &|_| true,
     )
 }
 
@@ -476,6 +491,8 @@ fn push_and_track(
     timeout: Duration,
     is_push_wanted: &dyn Fn(&Path) -> bool,
     failed_targets: &mut std::collections::HashMap<PathBuf, git_push::PushTarget>,
+    scoped: &[PathBuf],
+    still_wanted: &dyn Fn(&Path) -> bool,
 ) -> Vec<(PathBuf, FolderPush)> {
     folders
         .iter()
@@ -484,12 +501,21 @@ fn push_and_track(
             let mut attempted = None;
             let pushed = match git_push::guarded_push(git, folder, timeout, |target| {
                 attempted = Some(target.clone());
-                true
+                (!scoped.contains(folder) || target.outside.is_empty()) && still_wanted(folder)
             }) {
                 Ok(outcome) => FolderPush::Done(outcome),
                 Err(err) => {
                     if let Some(target) = attempted {
+                        let needs_review = scoped.contains(folder) && !target.outside.is_empty();
                         failed_targets.insert(folder.clone(), target);
+                        if needs_review {
+                            return (
+                                folder.clone(),
+                                FolderPush::Failed(
+                                    "待傳歷史含備份範圍外檔案，請檢視後再決定是否推送。".into(),
+                                ),
+                            );
+                        }
                     }
                     FolderPush::Failed(format!("{err:#}"))
                 }
@@ -654,6 +680,24 @@ mod tests {
         let st = state.lock().unwrap();
         assert!(!st.is_running && !st.is_pushing, "the run has ended");
         st.report.clone().unwrap()
+    }
+
+    #[test]
+    fn workbench_scoped_push_does_not_leak_transient_paths() {
+        let dir = tempdir().unwrap();
+        let (remote, notes) = repo_with_remote(dir.path());
+        let before = head(&remote, "main");
+        fs::write(notes.join("private.txt"), "fixture").unwrap();
+        git(&notes, &["add", "-A"]);
+        git(&notes, &["commit", "-m", "intermediate"]);
+        git(&notes, &["rm", "private.txt"]);
+        git(&notes, &["commit", "-m", "remove"]);
+        fs::write(notes.join("safe.md"), "ok").unwrap();
+        let mut run = settings(vec![notes.clone()], true);
+        run.notes_only.push(notes.clone());
+        let report = report_after_run(&run);
+        assert_eq!(head(&remote, "main"), before);
+        assert!(matches!(report.pushes[0].1, FolderPush::Failed(_)));
     }
 
     #[test]
@@ -823,6 +867,7 @@ mod tests {
             message: "update 1 files".into(),
         };
         let report = BackupReport {
+            checked_at: Default::default(),
             versions: Default::default(),
             started_at: now,
             finished_at: now,
@@ -883,5 +928,172 @@ mod tests {
     fn missing_folder_is_reported() {
         let report = back_up_folders(Path::new("git"), &[PathBuf::from("/no/such/folder")], true);
         assert_eq!(report.folders[0].1, FolderBackup::Missing);
+    }
+    #[test]
+    fn workbench_slow_push_and_dirty_editor_leave_other_roots_available() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let (remote, a) = repo_with_remote(dir.path());
+        let b = dir.path().join("independent");
+        fs::create_dir(&b).unwrap();
+        new_repo(&b);
+        let hook = remote.join("hooks/pre-receive");
+        fs::write(&hook,"#!/bin/sh\ntouch slow-started\nfor i in 1 2 3 4 5 6; do test -e allow-exit && exit 0; sleep 1; done\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        git(&remote, &["config", "core.hooksPath", "hooks"]);
+        let cfg = Arc::new(Mutex::new(AppConfig {
+            folders: vec![a.clone(), b.clone()],
+            auto_push: true,
+            ..Default::default()
+        }));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let scheduler = Scheduler::start(cfg, dirty.clone());
+        scheduler.dirty_path(Some(a.join("first.md")));
+        fs::write(a.join("first.md"), "editing").unwrap();
+        fs::write(b.join("b.md"), "first").unwrap();
+        let until = |test: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !test() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(30));
+            }
+        };
+        until(&|| {
+            scheduler
+                .last_report()
+                .is_some_and(|r| r.versions.contains_key(&b))
+        });
+        assert_eq!(head(&a, "HEAD"), head(&remote, "main"));
+        dirty.store(false, Ordering::Release);
+        scheduler.request_now();
+        until(&|| remote.join("slow-started").exists());
+        let old = head(&b, "HEAD");
+        fs::write(b.join("b.md"), "second").unwrap();
+        scheduler.request_now();
+        until(&|| head(&b, "HEAD") != old);
+        assert_ne!(head(&a, "HEAD"), head(&remote, "main"));
+        fs::write(remote.join("allow-exit"), "ok").unwrap();
+        scheduler.stop();
+        assert_eq!(head(&a, "HEAD"), head(&remote, "main"));
+    }
+
+    #[test]
+    fn workbench_retry_disabled_then_confirm_exact_history() {
+        let dir = tempdir().unwrap();
+        let (remote, root) = repo_with_remote(dir.path());
+        let before = head(&remote, "main");
+        fs::write(root.join("other.txt"), "not a note").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "local"]);
+        let cfg = Arc::new(Mutex::new(AppConfig {
+            folders: vec![root.clone()],
+            notes_only: vec![root.clone()],
+            auto_push: true,
+            ..Default::default()
+        }));
+        let scheduler = Scheduler::start(cfg.clone(), Arc::new(AtomicBool::new(false)));
+        let start = Instant::now();
+        while scheduler.failed_target(&root).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(6));
+            thread::sleep(Duration::from_millis(30));
+        }
+        let at = scheduler.last_report().unwrap().started_at;
+        let target = scheduler.failed_target(&root).unwrap();
+        scheduler.retry_push(&root, at);
+        thread::sleep(Duration::from_millis(850));
+        assert_eq!(head(&remote, "main"), before);
+        cfg.lock().unwrap().auto_push = false;
+        scheduler.approve_push(&root, at, target.clone());
+        thread::sleep(Duration::from_millis(850));
+        assert_eq!(head(&remote, "main"), before);
+        cfg.lock().unwrap().auto_push = true;
+        scheduler.approve_push(&root, at, target);
+        while head(&remote, "main") == before {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(50));
+        }
+        scheduler.stop();
+        assert_eq!(head(&remote, "main"), head(&root, "HEAD"));
+    }
+
+    #[test]
+    fn workbench_other_root_pass_never_clears_a_pending_save() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let roots = [a.clone(), b.clone()];
+        let git = Path::new("git");
+        let first = back_up_folders(git, &roots, true);
+        let old = first.checked(&a);
+        let latest = old + Duration::from_secs(60);
+        let mut second = back_up_folders(git, std::slice::from_ref(&b), true);
+        second.checked_at.insert(b.clone(), latest);
+        let combined = merge_reports(second, Some(first), &roots);
+        assert_eq!(combined.checked(&a), old);
+        assert_eq!(combined.checked(&b), latest);
+        let saved = old + Duration::from_secs(30);
+        assert!(combined.has_pending_save(&[(a, saved)].into()));
+        assert!(!combined.has_pending_save(&[(b, saved)].into()));
+    }
+
+    #[test]
+    fn workbench_dirty_nested_note_defers_both_owners() {
+        let d = tempdir().unwrap();
+        let root = d.path().join("notes");
+        let nested = root.join("sub");
+        let other = d.path().join("notes2");
+        for path in [&root, &nested, &other] {
+            fs::create_dir(path).unwrap();
+            new_repo(path);
+            fs::write(path.join("edit.md"), "on disk").unwrap();
+        }
+        let cfg = Arc::new(Mutex::new(AppConfig {
+            folders: vec![root.clone(), nested.clone(), other.clone()],
+            ..Default::default()
+        }));
+        let scheduler = Scheduler::start(cfg, Arc::new(AtomicBool::new(true)));
+        scheduler.dirty_path(Some(nested.join("edit.md")));
+        let start = Instant::now();
+        while scheduler.last_report().is_none() && start.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let report = scheduler.last_report().unwrap();
+        scheduler.stop();
+        assert_eq!(report.folders.len(), 1);
+        assert_eq!(report.folders[0].0, other);
+        assert!(report.versions.contains_key(&other));
+        for path in [&root, &nested] {
+            assert!(!git_ops::status_porcelain(Path::new("git"), path)
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn workbench_independent_roots() {
+        let d = tempdir().unwrap();
+        let a = d.path().join("a");
+        let b = d.path().join("b");
+        for path in [&a, &b] {
+            fs::create_dir(path).unwrap();
+            new_repo(path);
+            fs::write(path.join("edit.md"), "ok").unwrap();
+        }
+        let mut raw = serde_json::to_value(AppConfig::default()).unwrap();
+        raw["folders"] = serde_json::json!([a, b]);
+        raw["policies"] = serde_json::json!([{"folder":a,"paused":true}]);
+        let cfg = Arc::new(Mutex::new(serde_json::from_value(raw).unwrap()));
+        let scheduler = Scheduler::start(cfg, Arc::new(AtomicBool::new(false)));
+        let start = Instant::now();
+        while scheduler.last_report().is_none() && start.elapsed() < Duration::from_secs(6) {
+            thread::sleep(Duration::from_millis(50))
+        }
+        scheduler.stop();
+        assert!(!git_ops::status_porcelain(Path::new("git"), &a)
+            .unwrap()
+            .is_empty());
+        assert!(git_ops::status_porcelain(Path::new("git"), &b)
+            .unwrap()
+            .is_empty());
     }
 }

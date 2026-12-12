@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 #[derive(Default)]
 pub(super) struct DocumentTools {
     dialog: Option<Dialog>,
+    quick: bool,
     info: Option<FileInfo>,
     pending: Option<Receiver<FileInfo>>,
     checked: Option<Instant>,
@@ -23,6 +24,7 @@ enum Dialog {
         name: String,
         error: String,
         focus: bool,
+        composing: bool,
     },
     Compare {
         path: PathBuf,
@@ -131,7 +133,12 @@ fn version_state(git: &Path, root: &Path, path: &Path) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn create_note(root: &Path, title: &str) -> Result<PathBuf, String> {
+    create_with_text(root, title, "")
+}
+
+fn create_with_text(root: &Path, title: &str, body: &str) -> Result<PathBuf, String> {
     let title = title.trim();
     if title.is_empty()
         || title.starts_with('.')
@@ -155,8 +162,9 @@ fn create_note(root: &Path, title: &str) -> Result<PathBuf, String> {
     if canonical != root {
         return Err("資料夾路徑已變更，請重新加入。".into());
     }
-    let path = canonical.join(name);
-    fs::File::create_new(&path).map_err(|err| match err.kind() {
+    let path = canonical.join(&name);
+    let dir = crate::safe_files::directory(root).map_err(|e| e.to_string())?;
+    crate::safe_files::create(&dir, &name, body).map_err(|err| match err.kind() {
         std::io::ErrorKind::AlreadyExists => "已有同名檔案，請換個名稱。".to_owned(),
         _ => format!("無法新增筆記：{err}"),
     })?;
@@ -164,7 +172,17 @@ fn create_note(root: &Path, title: &str) -> Result<PathBuf, String> {
 }
 
 impl NoteSyncApp {
+    pub(super) fn begin_quick_note(&mut self) {
+        self.begin_new_note();
+        if let Some(Dialog::New { name, .. }) = &mut self.document.dialog {
+            self.document.quick = true;
+            *name = chrono::Local::now()
+                .format("速記 %Y%m%d-%H%M%S")
+                .to_string();
+        }
+    }
     pub(super) fn begin_new_note(&mut self) {
+        self.document.quick = false;
         let folders = self.folders();
         let Some(root) = folders
             .iter()
@@ -187,6 +205,7 @@ impl NoteSyncApp {
             name: String::new(),
             error: String::new(),
             focus: true,
+            composing: false,
         });
     }
 
@@ -292,71 +311,90 @@ impl NoteSyncApp {
         let modal = egui::Modal::new(egui::Id::new("document-action")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 72.0).clamp(220.0, 540.0));
             match &mut dialog {
-                Dialog::New {
-                    root,
-                    name,
-                    error,
-                    focus,
-                } => {
-                    ui.heading("新增筆記");
+                Dialog::New { root, name, error, focus, composing } => {
+                    let quick = self.document.quick;
+                    ui.heading(if quick { "快速記錄" } else { "新增筆記" });
                     let folders = self.folders();
                     if !folders.contains(root) {
                         return true;
                     }
-                    egui::ComboBox::from_id_salt("note-root")
-                        .selected_text(crate::labels::folder_label(root, &folders))
-                        .show_ui(ui, |ui| {
-                            for folder in &folders {
-                                ui.selectable_value(
-                                    root,
-                                    folder.clone(),
-                                    crate::labels::folder_label(folder, &folders),
-                                );
+                    egui::ComboBox::from_id_salt("note-root").selected_text(crate::labels::folder_label(root, &folders)).show_ui(ui, |ui| {
+                        for folder in &folders {
+                            if ui.selectable_value(root, folder.clone(), crate::labels::folder_label(folder, &folders)).changed() {
+                                error.clear();
                             }
-                        });
+                        }
+                    });
                     ui.add(egui::Label::new(root.display().to_string()).wrap());
-                    let field = ui.add(
-                        egui::TextEdit::singleline(name)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("筆記名稱，自動加上 .md"),
-                    );
+                    let id = ui.make_persistent_id(if quick { "quick-note-text" } else { "new-note-name" });
+                    let focused = ui.memory(|memory| memory.has_focus(id));
+                    let choosing = name_ime_active(ui, composing);
+                    let field = if quick {
+                        ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                        ui.small("⌘Enter 儲存到上方資料夾，套用該資料夾的備份與推送設定。取消後保留草稿至本次程式結束。");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.commands.quick_text)
+                                .id(id)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(6)
+                                .hint_text("記下想法…"),
+                        )
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(name)
+                                .id(id)
+                                .return_key(None)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("筆記名稱，自動加上 .md"),
+                        )
+                    };
+                    if field.changed() {
+                        error.clear();
+                    }
                     if std::mem::take(focus) {
                         field.request_focus();
                     }
                     if !error.is_empty() {
                         ui.colored_label(ui.visuals().error_fg_color, &*error);
                     }
-                    if ui.button("取消").clicked() {
+                    let ready = !self.scheduler.is_running() && !name.trim().is_empty() && !*composing && (!quick || !self.commands.quick_text.trim().is_empty());
+                    let submit =
+                        focused && field.has_focus() && !choosing && ui.input_mut(|input| input.consume_key(if quick { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE }, egui::Key::Enter));
+                    let (cancel, create) = ui
+                        .horizontal(|ui| {
+                            let cancel = ui.button("取消").clicked();
+                            let create = widgets::add_primary_button(ui, ready, widgets::primary_button("建立筆記", 13.5)).clicked();
+                            (cancel, create)
+                        })
+                        .inner;
+                    if cancel {
                         return true;
                     }
-                    if ui
-                        .add_enabled(
-                            !self.scheduler.is_running() && !name.trim().is_empty(),
-                            egui::Button::new("建立筆記"),
-                        )
-                        .clicked()
-                    {
+                    if ready && (create || submit) {
                         if !self.save_before_leaving() {
                             self.open_error = "請先處理目前筆記的儲存問題。".into();
                             return true;
                         }
-                        match create_note(root, name) {
+                        let body = if quick { self.commands.quick_text.as_str() } else { "" };
+                        match create_with_text(root, name, body) {
                             Ok(path) => {
+                                if quick {
+                                    self.commands.quick_text.clear();
+                                }
                                 self.open(&path, ViewMode::Edit);
                                 self.was_editing = false;
                                 self.after_save();
                                 return true;
                             }
-                            Err(reason) => *error = reason,
+                            Err(reason) => {
+                                *error = reason;
+                                field.request_focus();
+                            }
                         }
                     }
                 }
                 Dialog::Compare { path, disk } => {
-                    let Some(note) = self
-                        .editor
-                        .as_mut()
-                        .filter(|e| &e.path == path && e.has_conflict)
-                    else {
+                    let Some(note) = self.editor.as_mut().filter(|e| &e.path == path && e.has_conflict) else {
                         return true;
                     };
                     ui.heading("比較外部版本");
@@ -380,13 +418,9 @@ impl NoteSyncApp {
                         }
                         return true;
                     }
-                    ui.allocate_ui(
-                        egui::vec2(
-                            ui.available_width(),
-                            (ctx.screen_rect().height() * 0.45).max(80.0),
-                        ),
-                        |ui| history_view::show_diff(ui, &note.text, disk),
-                    );
+                    ui.allocate_ui(egui::vec2(ui.available_width(), (ctx.screen_rect().height() * 0.45).max(80.0)), |ui| {
+                        history_view::show_diff(ui, &note.text, disk)
+                    });
                 }
                 Dialog::Restore(path) => {
                     let Some(note) = self.editor.as_mut().filter(|e| &e.path == path) else {
@@ -413,9 +447,88 @@ impl NoteSyncApp {
     }
 }
 
+// Return can arrive in the same frame that commits the last candidate.
+fn name_ime_active(ui: &egui::Ui, composing: &mut bool) -> bool {
+    let mut choosing = *composing;
+    ui.input(|input| {
+        for event in &input.events {
+            if let egui::Event::Ime(ime) = event {
+                choosing = true;
+                match ime {
+                    egui::ImeEvent::Preedit(text) => *composing = !text.is_empty(),
+                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => *composing = false,
+                    egui::ImeEvent::Enabled => {}
+                }
+            }
+        }
+    });
+    choosing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_the_destination_clears_the_old_duplicate_warning_without_creating() {
+        use crate::{config::AppConfig, scheduler::Scheduler};
+        use std::sync::{atomic::AtomicBool, Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("work");
+        let second = dir.path().join("private");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let config = Arc::new(Mutex::new(AppConfig {
+            folders: vec![first.clone(), second.clone()],
+            ..Default::default()
+        }));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let scheduler = Scheduler::start(config.clone(), dirty.clone());
+        scheduler.set_paused(true);
+        let mut app = NoteSyncApp::embedded(config, dirty, scheduler);
+        app.document.dialog = Some(Dialog::New {
+            root: first,
+            name: "plan".into(),
+            error: "已有同名檔案，請換個名稱。".into(),
+            focus: false,
+            composing: false,
+        });
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut render = |events| {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(740.0, 500.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| app.show_document_dialog(ctx))
+        };
+        for label in ["work", "private"] {
+            render(vec![]);
+            let pos = crate::app_ui::hub_tests::text_position(&render(vec![]), label).unwrap();
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![
+                egui::Event::PointerMoved(pos),
+                click(true),
+                click(false),
+            ]);
+        }
+        assert!(
+            matches!(&app.document.dialog, Some(Dialog::New { root, error, .. })
+            if root == &second && error.is_empty())
+        );
+        assert!(!second.join("plan.md").exists());
+        app.finish_embedded();
+    }
+
     #[test]
     fn create_never_escapes_or_replaces() {
         let dir = tempfile::tempdir().unwrap();

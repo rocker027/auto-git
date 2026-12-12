@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -114,7 +114,7 @@ pub fn build_prompt(problem: &Problem, git_facts: &str) -> String {
 - 優先保留本機與遠端雙方的修改。除非清楚說明會遺失哪些資料，不要建議 `git push --force` 或 `git reset --hard`。\n\
 - 遠端追蹤分支是上次 fetch 時的狀態，可能比實際遠端舊。\n\n\
 資料夾：{}\n\n錯誤訊息：\n```text\n{}\n```\n\nGit 資訊：\n```text\n{}\n```\n",
-        problem.folder.display(),
+        mask_credentials(&problem.folder.to_string_lossy()),
         mask_credentials(&problem.cause),
         mask_credentials(git_facts),
     )
@@ -123,12 +123,25 @@ pub fn build_prompt(problem: &Problem, git_facts: &str) -> String {
 /// Read-only Git commands whose output helps explain a failed sync.
 const FACT_COMMANDS: &[&[&str]] = &[
     &["status", "-sb"],
+    &["rev-parse", "--verify", "HEAD"],
     &["remote", "-v"],
     &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
     &["log", "--oneline", "-8", "@{u}..HEAD"],
     &["log", "--oneline", "-8", "HEAD..@{u}"],
-    &["diff", "--stat", "@{u}...HEAD"],
-    &["diff", "--stat", "HEAD...@{u}"],
+    &[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--stat",
+        "@{u}...HEAD",
+    ],
+    &[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--stat",
+        "HEAD...@{u}",
+    ],
 ];
 
 pub fn git_facts(git: &Path, folder: &Path) -> String {
@@ -167,7 +180,10 @@ pub fn mask_credentials(text: &str) -> String {
         }
     }
     masked.push_str(rest);
-    masked
+    static SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(bearer[ \t]+|(?:token|access_token|api[_-]?key|password|secret|authorization)["']?[ \t]*[:=][ \t]*["']?(?:(?:bearer|basic)[ \t]+)?)[^\x00-\x20&"'<>]+|(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{6,}"#).expect("有效的憑證遮蔽規則")
+    });
+    SECRETS.replace_all(&masked, "***").into_owned()
 }
 
 /// Runs the agent once in `folder` and returns what it printed.
@@ -259,6 +275,14 @@ fn tail(errors: &str, output: &str) -> String {
         .collect()
 }
 
+/// The evidence being reviewed is independent from edits to the prompt.
+struct Draft {
+    problem: Problem,
+    git: PathBuf,
+    pending: Receiver<(String, String)>,
+    fingerprint: Option<String>,
+}
+
 /// One analysis at a time, run off the UI thread.
 #[derive(Default)]
 pub struct AiAssist {
@@ -268,6 +292,10 @@ pub struct AiAssist {
     /// The folder the last analysis was about.
     pub asked_about: Option<Problem>,
     pub consent: Option<Problem>,
+    draft: Option<Draft>,
+    cancelled: Arc<AtomicBool>,
+    pub(crate) preview: Option<String>,
+    pub(crate) preview_failed: bool,
     /// Process group of the CLI while it runs; 0 when none.
     running: Arc<AtomicU32>,
 }
@@ -277,15 +305,104 @@ impl AiAssist {
         self.pending.is_some()
     }
 
+    pub(crate) fn prepare(&mut self, git: PathBuf, problem: &Problem) {
+        if self
+            .draft
+            .as_ref()
+            .is_none_or(|d| d.problem != *problem || d.git != git)
+        {
+            let (tx, rx) = mpsc::channel();
+            let p = problem.clone();
+            self.preview = None;
+            self.preview_failed = false;
+            self.draft = Some(Draft {
+                problem: p.clone(),
+                git: git.clone(),
+                pending: rx,
+                fingerprint: None,
+            });
+            thread::spawn(move || {
+                let facts = git_facts(&git, &p.folder);
+                let _ = tx.send((
+                    build_prompt(&p, &facts),
+                    crate::safe_files::digest(facts.as_bytes()),
+                ));
+            });
+        }
+        if let Some(draft) = self.draft.as_mut().filter(|_| self.preview.is_none()) {
+            match draft.pending.try_recv() {
+                Ok((text, fingerprint)) => {
+                    self.preview = Some(text);
+                    draft.fingerprint = Some(fingerprint);
+                }
+                Err(TryRecvError::Disconnected) => self.preview_failed = true,
+                Err(TryRecvError::Empty) => (),
+            }
+        }
+    }
+    pub(crate) fn dismiss(&mut self) {
+        self.consent = None;
+        self.preview = None;
+        self.preview_failed = false;
+        self.draft = None;
+    }
+    pub(crate) fn send_reviewed(&mut self, problem: Problem, search_path: OsString) {
+        if self.consent.as_ref() != Some(&problem)
+            || self.draft.as_ref().is_none_or(|d| d.problem != problem)
+            || self.is_busy()
+        {
+            return;
+        }
+        let Some(Draft {
+            git,
+            fingerprint: Some(expected),
+            ..
+        }) = self.draft.take()
+        else {
+            return;
+        };
+        let Some(prompt) = self.preview.take().filter(|p| !p.trim().is_empty()) else {
+            return;
+        };
+        self.dismiss();
+        self.launch(problem, search_path, move |p| {
+            let current = git_facts(&git, &p.folder);
+            if crate::safe_files::digest(current.as_bytes()) != expected {
+                return Err("Git 診斷資料已變更，未送出。請重新預覽。".into());
+            }
+            Ok(prompt)
+        });
+    }
+
+    #[cfg(test)]
     pub fn start(&mut self, git: PathBuf, problem: Problem, search_path: OsString) {
+        self.launch(problem, search_path, move |p| {
+            Ok(build_prompt(p, &git_facts(&git, &p.folder)))
+        });
+    }
+
+    fn launch(
+        &mut self,
+        problem: Problem,
+        search_path: OsString,
+        make_prompt: impl FnOnce(&Problem) -> Result<String, String> + Send + 'static,
+    ) {
         if self.is_busy() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
         let running = self.running.clone();
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = self.cancelled.clone();
         self.asked_about = Some(problem.clone());
         thread::spawn(move || {
-            let _ = sender.send(analyze(&git, &problem, &search_path, &running));
+            let result = make_prompt(&problem).and_then(|prompt| {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("這次備份結果已過期，未送出。".into());
+                }
+                analyze(&prompt, &search_path, &running)
+            });
+            let _ = sender.send(result);
         });
         self.pending = Some(receiver);
         self.outcome = None;
@@ -293,9 +410,10 @@ impl AiAssist {
 
     /// Forgets an answer about a problem that is gone.
     pub fn forget(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         self.outcome = None;
         self.asked_about = None;
-        self.consent = None;
+        self.dismiss();
     }
 
     /// Picks up a finished analysis; call once per frame.
@@ -324,6 +442,7 @@ impl AiAssist {
 /// The CLI runs in its own process group, so quitting the app would leave it behind.
 impl Drop for AiAssist {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         let leader = self.running.swap(0, Ordering::SeqCst);
         if leader != 0 {
             kill_group(leader);
@@ -331,23 +450,20 @@ impl Drop for AiAssist {
     }
 }
 
-fn analyze(
-    git: &Path,
-    problem: &Problem,
-    search_path: &OsStr,
-    running: &AtomicU32,
-) -> Result<Answer, String> {
+fn analyze(prompt: &str, search_path: &OsStr, running: &AtomicU32) -> Result<Answer, String> {
     let Some((agent, binary)) = find_agent(search_path) else {
         return Err(
             "找不到 AI CLI。請先安裝並登入 claude、codex 或 cursor-agent 其中一個。".into(),
         );
     };
-    let prompt = build_prompt(problem, &git_facts(git, &problem.folder));
+    // Do not let CLI project discovery load instructions or data from the
+    // affected repository in addition to the reviewed standard input.
+    let scratch = tempfile::tempdir().map_err(|e| format!("無法建立診斷暫存目錄：{e}"))?;
     ask(
         &binary,
         &agent,
-        &problem.folder,
-        &prompt,
+        scratch.path(),
+        prompt,
         search_path,
         AI_TIMEOUT,
         running,
@@ -385,6 +501,90 @@ mod tests {
     /// The fake CLI's directory first, then the system tools its script uses.
     fn search_path(dir: &Path) -> OsString {
         env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")]).unwrap()
+    }
+
+    #[test]
+    fn workbench_no_token_in_diagnostics() {
+        let s = mask_credentials("https://me:pwd@host/a?token=fixture_secret&name=a\nAuthorization: Bearer private_fixture");
+        assert!(
+            !s.contains("fixture_secret") && !s.contains("private_fixture") && !s.contains("pwd")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workbench_changed_diagnostics_never_launch_the_cli() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("notes");
+        fs::create_dir(&repo).unwrap();
+        assert!(run_git(Path::new("git"), &repo, &["init", "-q"])
+            .unwrap()
+            .status
+            .success());
+        fake_cli(
+            dir.path(),
+            "claude",
+            r#"touch "$(dirname "$0")/launched"; cat >/dev/null; echo ok"#,
+        );
+        let mut ai = AiAssist::default();
+        let p = problem(&repo);
+        ai.consent = Some(p.clone());
+        let start = Instant::now();
+        while ai.preview.is_none() && start.elapsed() < Duration::from_secs(5) {
+            ai.prepare("git".into(), &p);
+            thread::sleep(POLL_EVERY);
+        }
+        assert!(ai.preview.is_some());
+        fs::write(repo.join("changed.md"), "a new file after review").unwrap();
+        ai.send_reviewed(p, search_path(dir.path()));
+        while ai.is_busy() && start.elapsed() < Duration::from_secs(10) {
+            thread::sleep(POLL_EVERY);
+            ai.poll();
+        }
+        assert!(!dir.path().join("launched").exists());
+        assert!(ai
+            .outcome
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("重新預覽"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workbench_prompt_bytes() {
+        let dir = tempdir().unwrap();
+        fake_cli(
+            dir.path(),
+            "claude",
+            r#"test ! -e AGENTS.md || exit 1; cat >"$(dirname "$0")/received"; echo ok"#,
+        );
+        fs::write(dir.path().join("AGENTS.md"), "不應載入").unwrap();
+        let mut ai = AiAssist::default();
+        let p = problem(dir.path());
+        ai.consent = Some(p.clone());
+        ai.prepare("git".into(), &p);
+        let start = Instant::now();
+        while ai.preview.is_none() && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(POLL_EVERY);
+            ai.prepare("git".into(), &p);
+        }
+        assert!(ai.preview.is_some());
+        let exact = "已遮蔽\nGit status: 本機\n";
+        ai.preview = Some(exact.into());
+        ai.send_reviewed(p, search_path(dir.path()));
+        while ai.is_busy() && start.elapsed() < Duration::from_secs(10) {
+            thread::sleep(POLL_EVERY);
+            ai.poll();
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("received")).unwrap(),
+            exact.as_bytes()
+        );
+        assert!(ai.preview.is_none());
+        let raw = build_prompt(&problem(Path::new("/foo/token=fixture_secret")), "");
+        assert!(!raw.contains("fixture_secret"));
     }
 
     #[test]
@@ -602,6 +802,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let facts = git_facts(Path::new("git"), dir.path());
         assert!(facts.contains("$ git status -sb"));
-        assert!(facts.contains("$ git diff --stat HEAD...@{u}"));
+        assert!(facts.contains("$ git diff --no-ext-diff --no-textconv --stat HEAD...@{u}"));
     }
 }

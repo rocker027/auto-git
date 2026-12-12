@@ -1,5 +1,6 @@
 //! Lists Markdown notes inside the watched folders and filters them for search.
 
+pub(crate) mod search;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -21,6 +22,8 @@ pub struct Note {
     pub created: Option<SystemTime>,
     /// Lower-cased file text used for search.
     haystack: Arc<str>,
+    pub(crate) body: Arc<str>,
+    relative: String,
     pub index_warning: Option<String>,
     indexed_bytes: usize,
     fingerprint: Option<FileFingerprint>,
@@ -57,7 +60,11 @@ impl Note {
 
 /// Latest notes across watched folders; overlapping roots do not duplicate a file.
 pub fn recent_notes(library: &[FolderNotes]) -> Vec<&Note> {
-    let mut seen = HashSet::new();
+    recent_unpinned(library, &[])
+}
+
+pub(crate) fn recent_unpinned<'a>(library: &'a [FolderNotes], pinned: &[PathBuf]) -> Vec<&'a Note> {
+    let mut seen: HashSet<_> = pinned.iter().collect();
     let mut notes: Vec<_> = library
         .iter()
         .flat_map(|group| &group.notes)
@@ -95,16 +102,33 @@ pub fn scan_reusing_with_limit(
     previous: &[FolderNotes],
     limit: usize,
 ) -> Vec<FolderNotes> {
+    scan_page(
+        folders,
+        previous,
+        limit,
+        MAX_NOTES_PER_FOLDER,
+        128 * 1024 * 1024,
+    )
+}
+
+pub(crate) fn scan_page(
+    folders: &[PathBuf],
+    previous: &[FolderNotes],
+    limit: usize,
+    page: usize,
+    total: usize,
+) -> Vec<FolderNotes> {
     let limit = limit.min(16 * 1024 * 1024);
     let previous: HashMap<&Path, &Note> = previous
         .iter()
         .flat_map(|group| &group.notes)
         .map(|note| (note.path.as_path(), note))
         .collect();
-    let mut budget = 128 * 1024 * 1024;
+    let quota = total / folders.len().max(1);
     let mut library: Vec<_> = folders
         .iter()
         .map(|folder| {
+            let mut budget = quota;
             let mut notes = Vec::new();
             let exists = folder.is_dir();
             let mut scan_errors = Vec::new();
@@ -113,10 +137,18 @@ pub fn scan_reusing_with_limit(
                     folder,
                     &mut notes,
                     &previous,
-                    limit,
+                    (limit, page),
                     &mut budget,
                     &mut scan_errors,
                 );
+            }
+            for note in &mut notes {
+                note.relative = note
+                    .path
+                    .strip_prefix(folder.parent().unwrap_or(folder))
+                    .unwrap_or(&note.path)
+                    .to_string_lossy()
+                    .into_owned();
             }
             notes.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.title.cmp(&b.title)));
             FolderNotes {
@@ -182,7 +214,7 @@ fn walk(
     dir: &Path,
     notes: &mut Vec<Note>,
     previous: &HashMap<&Path, &Note>,
-    limit: usize,
+    (limit, page): (usize, usize),
     budget: &mut usize,
     errors: &mut Vec<String>,
 ) {
@@ -193,6 +225,9 @@ fn walk(
             return;
         }
     };
+    // Stable order keeps successive pages nested even on unsorted filesystems.
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_cached_key(|e| e.as_ref().ok().map(|e| e.file_name()));
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -201,7 +236,7 @@ fn walk(
                 continue;
             }
         };
-        if notes.len() >= MAX_NOTES_PER_FOLDER {
+        if notes.len() >= page {
             return;
         }
         let path = entry.path();
@@ -218,7 +253,7 @@ fn walk(
         };
         if kind.is_dir() {
             if !SKIPPED_DIRS.contains(&name.as_str()) {
-                walk(&path, notes, previous, limit, budget, errors);
+                walk(&path, notes, previous, (limit, page), budget, errors);
             }
         } else if kind.is_file() && is_markdown(&path) {
             let old = previous.get(path.as_path()).copied();
@@ -245,7 +280,7 @@ fn walk(
     }
 }
 
-fn is_markdown(path: &Path) -> bool {
+pub(crate) fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
@@ -258,13 +293,13 @@ fn read_note(path: PathBuf, previous: Option<&Arc<str>>) -> Note {
 }
 
 fn read_note_with_limit(path: PathBuf, previous: Option<&Arc<str>>, limit: usize) -> Note {
-    let metadata = fs::metadata(&path).ok();
+    let source = crate::safe_files::regular(&path);
+    let metadata = source.as_ref().ok().and_then(|file| file.metadata().ok());
     let modified = metadata.as_ref().and_then(|m| m.modified().ok());
     let created = metadata.as_ref().and_then(|m| m.created().ok());
     // Bound the read itself, not only the retained prefix of a potentially huge file.
     let mut text = Vec::new();
-    let result =
-        fs::File::open(&path).and_then(|file| file.take(limit as u64).read_to_end(&mut text));
+    let result = source.and_then(|file| Ok(file.take(limit as u64).read_to_end(&mut text)?));
     let index_warning = match result {
         Err(err) => {
             text.clear();
@@ -280,17 +315,20 @@ fn read_note_with_limit(path: PathBuf, previous: Option<&Arc<str>>, limit: usize
     };
     let indexed_bytes = text.len();
     let title = note_title(&path);
-    let haystack = format!("{}\n{}", path.display(), String::from_utf8_lossy(&text)).to_lowercase();
+    let body: Arc<str> = Arc::from(String::from_utf8_lossy(&text).as_ref());
+    let haystack = body.to_lowercase();
     let haystack = match previous {
         Some(previous) if previous.as_ref() == haystack => Arc::clone(previous),
         _ => Arc::from(haystack),
     };
     Note {
-        path,
         title,
         folder_label: String::new(),
         modified,
         created,
+        relative: crate::labels::file_name(&path),
+        path,
+        body,
         haystack,
         index_warning,
         indexed_bytes,
@@ -298,19 +336,31 @@ fn read_note_with_limit(path: PathBuf, previous: Option<&Arc<str>>, limit: usize
     }
 }
 
-/// A bounded excerpt around the first matching word, in the normalized index.
+/// Keep the hit near the leading edge, even when only a directory name matches.
 pub fn snippet(note: &Note, words: &[String]) -> String {
-    let body = note.haystack.split_once('\n').map_or("", |(_, body)| body);
-    let hit = words
-        .iter()
-        .filter_map(|word| body.find(word))
-        .min()
+    let first_hit = |text: &str| words.iter().filter_map(|word| text.find(word)).min();
+    let (source, folded_hit) = if let Some(hit) = first_hit(&note.haystack) {
+        (note.body.as_ref(), hit)
+    } else if let Some(hit) = first_hit(&note.relative.to_lowercase()) {
+        (note.relative.as_str(), hit)
+    } else {
+        (note.body.as_ref(), 0)
+    };
+    // Unicode lowercasing can change byte counts (İ). Map back to the original.
+    let mut offset = 0;
+    let hit = source
+        .char_indices()
+        .find_map(|(i, c)| {
+            offset += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            (offset > folded_hit).then_some(i)
+        })
         .unwrap_or(0);
-    let mut start = hit.saturating_sub(72);
-    while !body.is_char_boundary(start) {
-        start += 1;
-    }
-    let excerpt: String = body[start..]
+    let start = source[..hit]
+        .char_indices()
+        .rev()
+        .nth(2)
+        .map_or(0, |(pos, _)| pos);
+    let excerpt: String = source[start..]
         .chars()
         .take(110)
         .map(|c| if c.is_whitespace() { ' ' } else { c })
@@ -343,9 +393,10 @@ pub fn search_words(query: &str) -> Vec<String> {
 
 /// Every word must appear in the path or the text.
 pub fn matches(note: &Note, words: &[String]) -> bool {
+    let path = note.relative.to_lowercase();
     words
         .iter()
-        .all(|word| note.haystack.contains(word.as_str()))
+        .all(|word| path.contains(word) || note.haystack.contains(word))
 }
 
 #[cfg(test)]
@@ -353,6 +404,33 @@ mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
     use tempfile::tempdir;
+
+    #[test]
+    fn workbench_search_ignores_parent_and_preserves_case() {
+        let d = tempdir().unwrap();
+        let root = d.path().join("OnlyAncestor/Hub");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("文.md"), "CamelCase 驗證").unwrap();
+        let lib = scan(&[root]);
+        let n = &lib[0].notes[0];
+        assert!(!matches(n, &search_words("OnlyAncestor")));
+        assert!(snippet(n, &search_words("camel")).contains("CamelCase"));
+    }
+
+    #[test]
+    fn snippets_keep_the_hit_near_the_start_even_when_only_the_path_matches() {
+        let dir = tempdir().unwrap();
+        let note = dir.path().join("檢查結果.md");
+        fs::write(&note, format!("{}驗收文件下一段", "文字與表格".repeat(20))).unwrap();
+        let note = read_note(note, None);
+        for needle in ["驗收文件", "檢查結果"] {
+            let text = snippet(&note, &search_words(needle));
+            assert!(
+                text.chars().take(10).collect::<String>().contains(needle),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn expanded_scan_finds_text_after_the_default_prefix() {
@@ -401,6 +479,8 @@ mod tests {
             created: created.map(at),
             modified: modified.map(at),
             haystack: Arc::from(""),
+            body: Arc::from(""),
+            relative: path.into(),
             index_warning: None,
             indexed_bytes: 0,
             fingerprint: None,
@@ -426,6 +506,10 @@ mod tests {
         assert_eq!(recent.len(), 30);
         assert_eq!(recent.first().unwrap().path, Path::new("b/19.md"));
         assert_eq!(recent.last().unwrap().path, Path::new("a/5.md"));
+        let unpinned = recent_unpinned(&library, &["b/19.md".into(), "a/19.md".into()]);
+        assert_eq!(unpinned.len(), 30);
+        assert_eq!(unpinned.first().unwrap().path, Path::new("b/18.md"));
+        assert_eq!(unpinned.last().unwrap().path, Path::new("a/4.md"));
         assert_eq!(
             recent
                 .iter()

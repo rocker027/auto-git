@@ -4,8 +4,11 @@ mod forms;
 mod hub;
 #[cfg(test)]
 mod hub_flow_test;
+mod inspector;
+mod version_lookup;
 
 use hub::HubWorkspace;
+use version_lookup::VersionLookup;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -87,7 +90,6 @@ enum Outcome {
         notice: Option<String>,
     },
     Preview(Plan),
-    Retention(RetentionPlan),
     Pruned {
         bytes: u64,
         refreshed: Result<RetentionPlan>,
@@ -143,6 +145,9 @@ pub struct HarnessApp {
     plan: Option<Plan>,
     retention: Option<RetentionPlan>,
     retention_keep: u32,
+    lookup: Option<VersionLookup>,
+    lookup_notice: Option<Notice>,
+    inspector: Option<inspector::Inspector>,
     receipt: String,
     receipt_scope: Scope,
     notice: Option<Notice>,
@@ -198,6 +203,9 @@ impl HarnessApp {
             plan: None,
             retention: None,
             retention_keep: 3,
+            lookup: None,
+            lookup_notice: None,
+            inspector: None,
             receipt: String::new(),
             receipt_scope: Scope::Instructions,
             notice: None,
@@ -207,7 +215,7 @@ impl HarnessApp {
     }
 
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.lookup.is_some()
     }
 
     pub fn should_hold_window(&self) -> bool {
@@ -215,7 +223,8 @@ impl HarnessApp {
     }
 
     pub fn exit_busy(&self) -> bool {
-        self.busy() || self.hub.notes().is_some_and(|notes| notes.backup_active())
+        // A read-only lookup can be stopped on quit. Writes and backups must finish.
+        self.job.is_some() || self.hub.notes().is_some_and(|notes| notes.backup_active())
     }
 
     pub fn should_hold_exit(&self) -> bool {
@@ -241,6 +250,7 @@ impl HarnessApp {
     }
 
     pub fn finish_notes(&mut self) {
+        self.lookup = None;
         if let Some(notes) = self.hub.notes_mut() {
             notes.finish_embedded();
         }
@@ -286,7 +296,19 @@ impl HarnessApp {
         title: &'static str,
         work: impl FnOnce() -> Result<Outcome> + Send + 'static,
     ) {
-        if self.busy() {
+        if self.lookup.is_none() {
+            self.start_job(ctx, title, work);
+        }
+    }
+
+    // Only source reads and dry-run previews may share the runtime with a lookup.
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        title: &'static str,
+        work: impl FnOnce() -> Result<Outcome> + Send + 'static,
+    ) {
+        if self.job.is_some() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
@@ -300,6 +322,7 @@ impl HarnessApp {
     }
 
     fn poll(&mut self) {
+        self.poll_lookup();
         let Some(job) = &self.job else { return };
         let result = match job.receiver.try_recv() {
             Ok(result) => result,
@@ -352,7 +375,6 @@ impl HarnessApp {
                 self.draft = Some(draft);
             }
             Outcome::Saved { documents, notice } => self.saved(documents, notice),
-            Outcome::Retention(plan) => self.retention = Some(plan),
             Outcome::Pruned { bytes, refreshed } => {
                 let message = format!("已清理 {:.1} MB 的舊版本。", bytes as f64 / 1e6);
                 match refreshed {
@@ -442,6 +464,8 @@ impl HarnessApp {
     }
 
     fn set_deployment(&mut self, runtime: Runtime, identity: Identity) {
+        self.lookup = None;
+        self.lookup_notice = None;
         self.retention = None;
         self.runtime = Some(runtime);
         self.refresh_versions(Ok(identity));
@@ -477,7 +501,15 @@ impl HarnessApp {
     }
 
     fn deployment_ready(&self) -> bool {
-        self.runtime.is_some() && self.source_selected() && !self.should_hold_window()
+        self.can_preview() && self.lookup.is_none()
+    }
+
+    fn can_read_source(&self) -> bool {
+        self.job.is_none() && self.source_selected() && !self.dirty() && !self.composing
+    }
+
+    fn can_preview(&self) -> bool {
+        self.runtime.is_some() && self.can_read_source()
     }
 
     fn open_workspace(&mut self, ctx: &egui::Context, picker: bool) {
@@ -502,13 +534,13 @@ impl HarnessApp {
     }
 
     fn read_doc(&mut self, ctx: &egui::Context, doc: Document) {
-        if self.should_hold_window() || !self.source_selected() {
+        if !self.can_read_source() {
             return;
         }
         let Some(source) = self.workspace.as_ref().map(|w| w.source.clone()) else {
             return;
         };
-        self.submit(ctx, "正在讀取設定檔", move || {
+        self.start_job(ctx, "正在讀取設定檔", move || {
             let text = source.read(&doc)?;
             let skill_routing = (doc.kind == DocumentKind::Skill)
                 .then(|| source.skill_routing())
@@ -572,7 +604,7 @@ impl HarnessApp {
     }
 
     fn preview(&mut self, ctx: &egui::Context) {
-        if !self.deployment_ready() {
+        if !self.can_preview() {
             return;
         }
         let (Some(runtime), Some(ws)) = (self.runtime.clone(), &self.workspace) else {
@@ -581,17 +613,17 @@ impl HarnessApp {
         let source = ws.source.clone();
         let scope = self.scope;
         self.plan = None;
-        self.submit(ctx, "正在預覽變更", move || {
+        self.start_job(ctx, "正在預覽變更", move || {
             let plan = checked_preview(&source, |root| runtime.plan(root, scope))?;
             Ok(Outcome::Preview(plan))
         });
     }
 
     fn publish(&mut self, ctx: &egui::Context) {
-        self.retention = None;
         if !self.deployment_ready() || !self.plan.as_ref().is_some_and(|p| p.can_apply) {
             return;
         }
+        self.retention = None;
         let (Some(runtime), Some(ws), Some(plan)) =
             (self.runtime.clone(), &self.workspace, self.plan.take())
         else {
@@ -627,10 +659,10 @@ impl HarnessApp {
     }
 
     fn rollback(&mut self, ctx: &egui::Context, scope: Scope, path: PathBuf) {
-        self.retention = None;
         if self.should_hold_window() || scope == Scope::Configuration || !path.is_absolute() {
             return;
         }
+        self.retention = None;
         let Some(runtime) = self.runtime.clone() else {
             return;
         };
@@ -647,15 +679,16 @@ impl HarnessApp {
     }
 
     fn reload_deployment(&mut self, ctx: &egui::Context) {
-        self.retention = None;
         if self.busy() {
             return;
         }
+        self.retention = None;
+        self.lookup_notice = None;
         self.runtime = None;
         self.identity = None;
         self.identity_error = None;
         self.plan = None;
-        self.submit(ctx, "正在查詢本機版本", || {
+        self.submit(ctx, "正在讀取部署狀態", || {
             let (runtime, identity) = discover()?;
             Ok(Outcome::Deployment(runtime, identity))
         });

@@ -110,6 +110,18 @@ impl Source {
         self.checkout.text(&doc.relative)
     }
 
+    pub(crate) fn read_for_comparison(&self, doc: &Document, limit: u64) -> Result<String> {
+        use std::io::Read;
+        self.check_document(doc)?;
+        let file = self.checkout.file(&doc.relative)?;
+        ensure!(file.metadata()?.len() <= limit, "來源檔案超過比較上限");
+        let mut data = String::new();
+        file.take(limit + 1).read_to_string(&mut data)?;
+        ensure!(data.len() as u64 <= limit, "讀取時來源檔案已變大");
+        self.ensure_current()?;
+        Ok(data)
+    }
+
     pub fn save(&self, doc: &Document, original: &str, updated: &str) -> Result<()> {
         self.save_with_notice(doc, original, updated).map(|_| ())
     }
@@ -298,7 +310,7 @@ fn is_release_directory(path: &Path) -> bool {
             })
 }
 
-fn is_skill_path(path: &Path) -> bool {
+pub(crate) fn is_skill_path(path: &Path) -> bool {
     let mut parts = path.components();
     if parts.next() != Some(Component::Normal("skills".as_ref())) {
         return false;
@@ -311,7 +323,7 @@ fn is_skill_path(path: &Path) -> bool {
         && parts.next().is_none()
 }
 
-fn valid_skill_id(name: &str) -> bool {
+pub(crate) fn valid_skill_id(name: &str) -> bool {
     name.as_bytes()
         .first()
         .is_some_and(u8::is_ascii_alphanumeric)

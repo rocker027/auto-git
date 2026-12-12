@@ -27,6 +27,14 @@ open "dist/Harness Desktop.app"
 
 在「版本管理」展開「舊版本與空間清理」，選擇額外保留最近 0、1、3 或 5 個版本，預設 3 個。查詢後會列出保留與可清理項目。修改保留數量後須重新查詢。若管理工具無法確認引用，清理會停用。刪除後，依賴這些版本的舊收據可能無法還原。
 
+### 本機部署檢查
+
+「部署概覽」的「檢查四個 CLI 與比較內容」會核對 Claude Code、Codex、Cursor 和 Antigravity 的執行檔、受管指令與已登記技能的 `SKILL.md`。找到執行檔只表示本機路徑可用。程式不會為這項檢查啟動 CLI 或呼叫模型，實際執行驗證會標為 NOT RUN。
+
+- 「部署與來源」可逐行比對所選 CLI 的部署快照與來源專案已儲存的文件。技能和指令可分屬不同版本。請先儲存要比較的草稿。
+- 「兩個快照」可選本機仍保留的任兩版，查看設定、指令、規則或技能檔案的增刪行與行號。「不同 CLI」則比對已安裝的主指令或同名技能。單檔上限 2 MiB，兩側合計最多 20 萬行。快照內容必須符合清單雜湊。
+- 「舊版本與空間清理」列出本機設定、指令和技能交易收據中，還原時會重新引用候選版本的項目。未讀取的封存或外部收據仍可能受影響。若收據、引用或清理計畫改變，須重新查詢。管理工具無法判定版本引用時，清理會保持停用。
+
 ## SDLC Hub
 
 1. 啟動後會直接顯示「筆記」，頂部工具列可切換「筆記」（⌘1）、「備份」（⌘2）與「Harness 設定」。沿用 Note Sync 已設定的資料夾。首次使用可按「加入 AI SDLC Hub 備份」，加入 `SDLC_HUB_PATH` 指定的目錄，預設位置是 `~/Documents/code/ai-sdlc-hub`。其他位置可從「＋ 加入資料夾」選取。
@@ -39,24 +47,25 @@ open "dist/Harness Desktop.app"
 macOS 儲存筆記時會保留檔案屬性。若其他程式仍開著原檔，請記下畫面上的復原路徑，待對方關閉後再比對內容。自動加入 Git 的檔案會排除這些隱藏的復原檔。
 
 - **加入資料夾**會先預覽範圍，確認前不會在選取的資料夾建立 Git 儲存庫。既有設定與 AI SDLC Hub 預設沿用整庫備份。新的一般資料夾預設只備份 Markdown、PNG、JPEG、GIF、WebP、SVG、PDF，略過隱藏路徑、target 和 node_modules。若使用舊版程式，它可能不認得新範圍，請避免用舊版開啟同一設定。
-- **遠端推送**仍預設關閉。啟用後推送目前分支所有尚未上傳的提交，包含其他檔案的歷史。備份範圍只限制本程式這次加入提交的檔案。中途關閉推送會略過後續資料夾。推送失敗時可在該資料夾按「重新推送」，不會順便提交新文件。
-- **筆記**可用 ⌘N 在已加入的根目錄新增檔案。釘選後可從側欄快速開啟。選「並排」可同步編輯與預覽，空間不足時先顯示編輯器。「歷史」從背景載入版本，可與目前內容比較。檔案狀態會區分 Git 忽略、尚未追蹤和與本機版本一致。
-- **搜尋**每個資料夾最多列出 5,000 則筆記。預設索引每檔前 256 KiB，有截斷提示時可擴大至每檔 16 MiB，每輪內容上限 128 MiB。搜尋摘要使用小寫索引文字。
-- **儲存衝突**可先比較差異，再決定是否捨棄編輯，或保留自己的副本。原檔已移動或刪除時，⌘S 不會直接重建。要在原位置重建，請按「重新建立原檔…」並確認。
-- **AI 分析**會先詢問同意。診斷內容包括路徑、檔名、Git 狀態、遠端、提交訊息與錯誤，會由已登入的 AI CLI 傳到其雲端服務。資料夾、錯誤原因或備份批次改變後，舊結果會失效。
+- **搜尋與收藏**可用 ⌘F。搜尋範圍包含根目錄名稱、相對路徑、檔名與內文，忽略根目錄以上的共同路徑。每個資料夾內依標題完全命中、標題部分命中、路徑、內文排序，同一級依修改時間排列。摘要保留原文大小寫。在「搜尋收藏」可保存常用條件或移除收藏。
+- **組合篩選**可輸入 `project:UED type:verification after:2026-12-01` 找某專案在指定日期之後的驗證文件。用 `status:blocked` 查文件狀態，`is:pinned` 限定釘選。多個條件須同時符合。日期優先使用文件的 `work_date`，缺少時使用本機修改日。結構化篩選只查本機索引。
+- **索引範圍**每個資料夾先載入 5,000 則，可在清單底部繼續載入。預設搜尋每檔前 256 KiB，手動擴大至最多 16 MiB。每次掃描的 128 MiB 內容預算由各根目錄均分，超過預算仍能用檔名查找。大型索引在背景搜尋。檔案異動會觸發更新，每兩分鐘重新核對，監看無法啟用時改為每十秒掃描。
+- **任務工作台**從側欄「任務」開啟，依 schema v3 的專案與任務編號合併計畫、驗證等文件。可篩選未完成、待驗證或受阻的任務，直接接續、複製交接或依日期複製週報素材。驗證狀態取自文件內的表格。若紀錄有完整受測版本，可自行選擇 Git 工作樹比較 HEAD、未提交變更與差異統計。這項比對不會重新執行驗證。
+- **指令與速記**按 ⌘K 查指令、筆記、任務或收藏。⌘N 新建空白筆記。程式執行且持有備份鎖時可用全域 ⇧⌘N 速記，確認資料夾後按 ⌘Enter 存成 Markdown。取消後文字暫留在記憶體，結束程式即清除。若快捷鍵註冊失敗，可從指令面板速記。
+- **閱讀與導覽**開啟多篇筆記後，頂部會出現分頁，⌘[ 和 ⌘] 可返回與前進。切換前會儲存修改，衝突時保留編輯。選「大綱與連結」跳到 Markdown 標題或查看連出與反向連結，支援 `[[筆記名稱]]` 與 `[[資料夾/筆記|別名]]`。比對僅限索引內的筆記，同名目標由你選擇。
+- **儲存衝突**可先比較兩份內容，再選擇保留副本或捨棄編輯。原檔已移動或刪除時，⌘S 不會直接重建。要在原位置重建，請按「重新建立原檔…」並確認。
+- **版本與復原**在「歷史」可查看 Git 辨識的改名前版本，每次載入 50 筆。到「備份」開啟「時間軸與復原」，可按資料夾查閱歷次檔案變更，以及已刪除、已改名、衝突和遺留的 `.harness-desktop-*.bak`。預覽後可另存新副本，不覆寫現有檔案。尚未進入 Git 且沒有其他副本的遺失內容無法復原。檔名摘要只在本機顯示，提交訊息沿用 `update N files`。
+- **分開排程**每個資料夾的「設定」可選預設間隔或 1、5、15、30、60 分鐘，也可暫停排程或改為僅本機。手動備份仍可在暫停時建立本機版本。編輯未存或推送較慢時，其他獨立資料夾仍可備份。若無法判定編輯所屬資料夾，會暫停本輪。可選擇在連續失敗或待確認時接收通知，通知不含路徑或錯誤原文。
+- **遠端推送**預設關閉。「推送預覽」使用本機記錄的上游版本。沒有追蹤版本，或抓取與推送目的地不同時，會檢查整條分支。限定筆記與附件的資料夾若含範圍外歷史，連中途新增後又刪除的路徑也會列出，須另行確認該批內容。遠端、分支或版本變更後要重新檢查。整庫備份會推送該分支所有待傳提交。關閉推送只會阻止尚未開始的推送。重新推送不會順便提交新檔案。
+- **AI 分析**先在本機準備可編輯的診斷文字，自動遮蔽常見憑證，可再遮蔽資料夾。請自行檢查檔名、提交訊息與其他敏感資訊。按「同意並分析」後會再次核對 Git 診斷資料。若資料改變，會要求重新預覽。核對通過才會把你確認的文字交給已登入的 CLI。程式從空白暫存目錄啟動它，CLI 仍使用自己的全域設定和雲端服務。資料夾、錯誤原因或該資料夾的備份批次改變後，舊預覽與結果會失效。
 
 ## Note Sync 獨立版
 
-Lightweight macOS menu-bar tool for Markdown note folders:
+獨立版與 Harness Desktop 共用筆記和備份設定。關閉視窗會保留選單列程式，可從 Dock 或選單列重新開啟。按 ⌘Q 或「結束」離開。
 
-- Closing the window (red button) keeps the app running in the menu bar and backing up; 「顯示視窗」 in the menu bar icon or the Dock icon brings it back. ⌘Q or 「結束」 quits
-- Watch multiple folders and periodically `git add` + `git commit` (`update N files`)
-- Optional auto push, off by default: 「備份」 tab → 「自動推送」. After each backup the current branch is pushed to the upstream it already has (for example `origin/main` on GitHub), whenever it is ahead, so a push that failed is tried again next time. It never forces, pulls, adds a remote or sets an upstream, and sends no tags, submodules or other branches; a folder without an upstream on a remote is only backed up locally. Turning it off also stops the folders not yet pushed in the current run. When the remote has newer commits the push is refused and the status line asks for a `git pull`. The app has no terminal, so Git credentials must already work without a prompt (macOS keychain or an SSH agent); a push is stopped after 120 s
-- `git init` when a folder is not a repo. A folder inside another repo (not its top level) is skipped with a warning, so files outside the folder are never committed
-- Top switcher: 「筆記」 (⌘1) shows the note list on the left and the open document on the right; 「備份」 (⌘2) opens the full-width backup workspace, and returning to 「筆記」 restores the open note. In 「筆記」, 「最近更新」 shows the newest 30 Markdown notes across watched folders, ordered by the later of creation and modification time, without duplicate paths. This section starts expanded; folder sections start collapsed. Hover a note for its full path; right-click a note to copy its path or reveal it in Finder. Each folder still lists its Markdown notes, newest modified first. Click a folder title to fold or unfold it; searching shows matches in every folder and hides the recent section to avoid duplicate results. The search box filters by name, folder and text as you type; ⌘F jumps to it from either view. 「＋ 加入資料夾」 is at the end of the list
-- Optional: with [`qmd`](https://github.com/tobi/qmd) on PATH, matching notes from other qmd collections appear under 「其他地方」
-- Right: one note open for editing. It saves on its own about 1 s after you stop typing, and before switching notes, closing or quitting; ⌘S saves at once. 「編輯｜預覽｜並排｜歷史」 switches between the editor, rendered Markdown (⌘E toggles these two) and the note's backed-up versions. 「歷史」 is read only: pick a version to view it, copy its text, or save it as a new note next to the original; the open note is never changed. Autosave never overwrites a note changed elsewhere and never recreates one moved or deleted elsewhere; it stops and offers the newer version, and waits while an input method is still composing. Unsaved edits pause auto-commit
-- The line below the search box tells whether everything is backed up; click it to open the 「備份」 tab. Its time is when the newest version was made (hover for the last check), and 「已存檔，等下次備份」 means a save is not in a version yet; with auto push on it reads 「已備份並推送」 once every folder has reached its remote, and a failed push shows as a warning while the local version is kept. The 「備份」 tab shows the same state with its full explanation, and holds the 「自動備份」 and 「自動推送」 switches, 「立即備份」, and the watched folders with add and remove
+- 「筆記」可切換「編輯」、「預覽」、「並排」和「歷史」。⌘E 切換編輯與預覽，⌘S 立即儲存。停止輸入約一秒後自動儲存，輸入法選字期間會等候。側欄「最近更新」顯示最近建立或修改的 30 篇筆記。安裝 [qmd](https://github.com/tobi/qmd) 後，一般文字搜尋還可顯示其他集合的結果。
+- 「備份」可手動建立版本。未初始化的資料夾會建立 Git 儲存庫。若資料夾在另一個儲存庫之內且本身並非根目錄，程式會跳過並提示。
+- 自動推送只使用現有上游，不會強制覆寫、合併、新增遠端、設定上游或推送標籤、子模組與其他分支。Git 必須能以鑰匙圈或 SSH agent 等方式免互動驗證。單次推送上限 120 秒。遠端已有新提交而推送遭拒時，先在 Git 核對雙方版本。
 
 ### Note Sync requirements
 

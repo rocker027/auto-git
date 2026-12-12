@@ -3,7 +3,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-fn fixture() -> (TempDir, HarnessApp) {
+pub(super) fn fixture() -> (TempDir, HarnessApp) {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path();
     assert!(

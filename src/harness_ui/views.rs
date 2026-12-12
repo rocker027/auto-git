@@ -7,7 +7,7 @@ use crate::theme;
 use crate::widgets::{add_primary_button, primary_button, secondary_label};
 use egui::{Button, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui};
 
-const SETTINGS_MAX_WIDTH: f32 = 760.0;
+pub(super) const SETTINGS_MAX_WIDTH: f32 = 760.0;
 
 impl HarnessApp {
     pub(super) fn show(&mut self, ctx: &egui::Context) {
@@ -23,6 +23,7 @@ impl HarnessApp {
         self.track_editor_ime(ctx);
         self.handle_global_shortcuts(ctx, current, &mut selected);
         self.show_top_bar(ctx, current, &mut selected);
+        self.show_lookup_progress(ctx);
 
         if self.page != Page::Editor {
             self.composing = false;
@@ -56,16 +57,37 @@ impl HarnessApp {
         if std::mem::take(&mut self.save_requested) {
             self.save(ctx);
         }
+        if let Some(request) = self.hub.notes_mut().and_then(|app| app.settings_request()) {
+            selected = match request {
+                "editor" => Page::Editor,
+                "versions" => Page::Versions,
+                "publish" => Page::Publish,
+                _ => Page::Overview,
+            };
+        }
         self.apply_navigation(ctx, current, selected);
         if self.page.is_settings() {
             self.settings_page = self.page;
         }
         self.confirmation(ctx);
+        self.show_inspector(ctx);
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context, current: Page, selected: &mut Page) {
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.inspector.is_some() {
             return;
+        }
+        if let Some(notes) = self.hub.notes_mut() {
+            if notes.hotkey(ctx) && !self.composing {
+                *selected = Page::Notes;
+            }
+            if current.is_settings()
+                && !self.composing
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+            {
+                notes.open_palette();
+                *selected = Page::Notes;
+            }
         }
         if current == Page::Editor
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
@@ -189,20 +211,22 @@ impl HarnessApp {
                     .inner_margin(panel_margin),
             )
             .show(ctx, |ui| {
+                theme::centered_column(ui, SETTINGS_MAX_WIDTH, |ui| {
+                    let sections = [
+                        (Page::Overview, "部署概覽"),
+                        (Page::Editor, "指令與技能"),
+                        (Page::Publish, "發布變更"),
+                        (Page::Versions, "版本管理"),
+                    ];
+                    underline_tabs(ui, selected, &sections);
+                });
+                ui.add_space(2.0);
                 ScrollArea::vertical()
                     .id_salt(("workspace-page", self.page as u8))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         theme::centered_column(ui, SETTINGS_MAX_WIDTH, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
-                            let sections = [
-                                (Page::Overview, "部署概覽"),
-                                (Page::Editor, "指令與技能"),
-                                (Page::Publish, "發布變更"),
-                                (Page::Versions, "版本管理"),
-                            ];
-                            underline_tabs(ui, selected, &sections);
-                            ui.add_space(2.0);
                             match self.page {
                                 Page::Overview => self.overview(ui),
                                 Page::Editor => self.editor(ui),
@@ -264,6 +288,7 @@ impl HarnessApp {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             self.show_deployment_table(ui);
+            self.inspect_button(ui, inspector::Mode::Health, "檢查四個 CLI 與比較內容");
         });
         theme::section_card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -390,7 +415,12 @@ impl HarnessApp {
             }
             self.document_picker(ui);
             if self.draft.is_none() {
-                secondary_label(ui, "選取檔案後即可編輯。");
+                let hint = if self.lookup.is_some() {
+                    "可選取檔案閱讀，版本查詢結束後即可編輯。"
+                } else {
+                    "選取檔案後即可編輯。"
+                };
+                secondary_label(ui, hint);
             } else {
                 self.show_draft_header(ui);
             }
@@ -456,8 +486,7 @@ impl HarnessApp {
     }
 
     fn document_picker(&mut self, ui: &mut Ui) {
-        let dirty = self.dirty();
-        let enabled = !self.busy() && !dirty;
+        let enabled = self.can_read_source();
         let Some(workspace) = &self.workspace else {
             return;
         };
@@ -524,7 +553,10 @@ impl HarnessApp {
                     self.confirm = Some(Confirmation::Discard);
                 }
                 secondary_label(ui, "先儲存或捨棄修改，才能換檔。");
-            } else if ui.add_enabled(idle, Button::new("重新讀取檔案")).clicked() {
+            } else if ui
+                .add_enabled(self.can_read_source(), Button::new("重新讀取檔案"))
+                .clicked()
+            {
                 if let Some(draft) = &self.draft {
                     self.read_doc(ui.ctx(), draft.doc.clone());
                 }
@@ -570,6 +602,7 @@ impl HarnessApp {
 
     fn publication(&mut self, ui: &mut Ui) {
         ui.heading("套用到這台電腦");
+        self.inspect_button(ui, inspector::Mode::Source, "逐行比較部署與來源");
         theme::compact_card(ui).inner_margin(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 5.0;
@@ -583,7 +616,9 @@ impl HarnessApp {
 
     fn version_management(&mut self, ui: &mut Ui) {
         ui.heading("版本管理");
+        self.inspect_button(ui, inspector::Mode::Versions, "比較歷史版本或不同 CLI");
         theme::compact_card(ui).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             self.rollback_controls(ui);
             self.release_cleanup(ui);
         });
@@ -631,7 +666,7 @@ impl HarnessApp {
 
     fn show_scope_and_preview_trigger(&mut self, ui: &mut Ui) {
         let mut scope = self.scope;
-        ui.add_enabled_ui(!self.busy(), |ui| {
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("套用範圍");
                 scope_picker(ui, &mut scope);
@@ -648,7 +683,7 @@ impl HarnessApp {
         } else {
             "預覽變更"
         };
-        let ready = self.deployment_ready();
+        let ready = self.can_preview();
         ui.horizontal_wrapped(|ui| {
             let preview = if ready && !self.plan.as_ref().is_some_and(|p| p.can_apply) {
                 add_primary_button(ui, true, primary_button(preview_label, 13.5))
@@ -721,19 +756,14 @@ impl HarnessApp {
             });
             if previous != self.retention_keep {
                 self.retention = None;
+                self.lookup_notice = None;
             }
-            secondary_label(
-                ui,
-                "使用中的版本與可辨識的引用會自動保留。數量是額外保留的最近版本。",
-            );
+            secondary_label(ui, "使用中的版本與可辨識的引用會自動保留。數量是額外保留的最近版本。");
             if ui.add_enabled(ready, Button::new("查詢本機版本")).clicked() {
-                if let Some(runtime) = self.runtime.clone() {
-                    self.retention = None;
-                    let keep = self.retention_keep;
-                    self.submit(ui.ctx(), "正在查詢本機版本", move || {
-                        Ok(Outcome::Retention(runtime.retention_plan_with_keep(keep)?))
-                    });
-                }
+                self.start_lookup();
+            }
+            if let Some(notice) = &self.lookup_notice {
+                show_notice_banner(ui, notice);
             }
             let Some(plan) = &self.retention else { return };
             for (label, entries) in [("保留", &plan.retained), ("可清理", &plan.candidates)] {
@@ -743,43 +773,38 @@ impl HarnessApp {
                         .created
                         .and_then(|time| time.elapsed().ok())
                         .map(|d| format!("本機建立於{}", crate::status::time_ago(d)))
-                        .or_else(|| {
-                            entry
-                                .modified
-                                .and_then(|time| time.elapsed().ok())
-                                .map(|d| format!("更新於{}", crate::status::time_ago(d)))
-                        })
+                        .or_else(|| entry.modified.and_then(|time| time.elapsed().ok()).map(|d| format!("更新於{}", crate::status::time_ago(d))))
                         .unwrap_or_else(|| "建立時間未知".into());
-                    ui.label(format!(
-                        "{label}　{version}　{:.12}　{:.1} MB　{age}",
-                        entry.hash,
-                        entry.bytes as f64 / 1e6
-                    ))
-                    .on_hover_text(format!(
-                        "{}\n{}",
-                        entry.hash,
-                        entry.reasons.join("\n")
-                    ));
+                    ui.label(format!("{label}　{version}　{:.12}　{:.1} MB　{age}", entry.hash, entry.bytes as f64 / 1e6))
+                        .on_hover_text(format!("{}\n{}", entry.hash, entry.reasons.join("\n")));
                 }
             }
-            secondary_label(
-                ui,
-                "管理工具未提供逐筆收據影響清單。永久刪除後，依賴這些版本的收據可能無法還原。",
-            );
+            if !plan.candidates.is_empty() {
+                let impact = &plan.impact;
+                ui.strong(format!("已檢查 {} 張本機收據 · 影響 {} 張 · 未知 {} 項", impact.checked, impact.affected.len(), impact.unknown.len()));
+                secondary_label(
+                    ui,
+                    "檢查本機的指令、技能和設定交易。只列還原時會重新引用清理版本的收據。其他位置、封存收據和未能核對的項目仍可能受影響。",
+                );
+                if !impact.affected.is_empty() || !impact.unknown.is_empty() {
+                    ui.collapsing("查看收據影響", |ui| {
+                        for (id, hashes) in &impact.affected {
+                            let versions = hashes.iter().map(|h| format!("{h:.12}")).collect::<Vec<_>>().join("、");
+                            ui.label(format!("{id} → {versions}")).on_hover_text(hashes.iter().cloned().collect::<Vec<_>>().join("\n"));
+                        }
+                        for id in &impact.unknown {
+                            ui.colored_label(ui.visuals().warn_fg_color, format!("無法完整核對　{id}"));
+                        }
+                    });
+                }
+            }
             if !plan.unknown_references.is_empty() {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "有版本引用無法確認，已暫停清理。",
-                )
-                .on_hover_text(plan.unknown_references.join("\n"));
+                ui.colored_label(ui.visuals().warn_fg_color, "有版本引用無法確認，已暫停清理。")
+                    .on_hover_text(plan.unknown_references.join("\n"));
             } else if plan.candidates.is_empty() {
                 ui.label("目前沒有可清理的版本。");
             } else {
-                let label = format!(
-                    "清理 {} 個版本（{:.1} MB）…",
-                    plan.candidates.len(),
-                    plan.eligible_bytes as f64 / 1e6
-                );
+                let label = format!("清理 {} 個版本（{:.1} MB）…", plan.candidates.len(), plan.eligible_bytes as f64 / 1e6);
                 if ui.add_enabled(ready, Button::new(label)).clicked() {
                     self.confirm = Some(Confirmation::Prune);
                 }
@@ -847,6 +872,11 @@ impl HarnessApp {
                             plan.candidates.len(),
                             plan.eligible_bytes as f64 / 1e6
                         ));
+                        ui.label(format!(
+                            "已知影響 {} 張收據，另有 {} 項無法完整核對。",
+                            plan.impact.affected.len(),
+                            plan.impact.unknown.len()
+                        ));
                     }
                     "永久刪除"
                 }
@@ -878,7 +908,7 @@ impl HarnessApp {
         });
         if response.inner == Some(true) {
             match self.confirm.take() {
-                Some(Confirmation::Prune) => {
+                Some(Confirmation::Prune) if !self.busy() => {
                     if let (Some(runtime), Some(plan)) =
                         (self.runtime.clone(), self.retention.take())
                     {
@@ -894,7 +924,7 @@ impl HarnessApp {
                 }
                 Some(Confirmation::Discard) => self.discard_draft(),
                 Some(Confirmation::Rollback(scope, path)) => self.rollback(ctx, scope, path),
-                None => (),
+                Some(Confirmation::Prune) | None => (),
             }
         } else if response.inner == Some(false) || response.should_close() {
             self.confirm = None;
