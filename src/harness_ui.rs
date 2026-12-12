@@ -12,7 +12,7 @@ mod views;
 
 use crate::harness_prefs;
 use crate::harness_runtime::{
-    next_release_version, Identity, LabelBump, Plan, Publication, Runtime, Scope, VersionStep,
+    next_release_version, Identity, LabelBump, Plan, Publication, RetentionPlan, Runtime, Scope, VersionStep,
 };
 use crate::harness_source::{Document, DocumentKind, SkillRouting, Source};
 use anyhow::{Context, Result};
@@ -82,6 +82,8 @@ enum Outcome {
         notice: Option<String>,
     },
     Preview(Plan),
+    Retention(RetentionPlan),
+    Pruned(u64),
     /// The release label was committed, so the operator must confirm a new preview.
     VersionBumped {
         plan: Result<Plan>,
@@ -107,6 +109,7 @@ struct Job {
 }
 
 enum Confirmation {
+    Prune,
     Discard,
     Rollback(Scope, PathBuf),
 }
@@ -130,6 +133,7 @@ pub struct HarnessApp {
     save_requested: bool,
     scope: Scope,
     plan: Option<Plan>,
+    retention: Option<RetentionPlan>,
     receipt: String,
     receipt_scope: Scope,
     notice: Option<Notice>,
@@ -183,6 +187,7 @@ impl HarnessApp {
             save_requested: false,
             scope: Scope::Instructions,
             plan: None,
+            retention: None,
             receipt: String::new(),
             receipt_scope: Scope::Instructions,
             notice: None,
@@ -337,6 +342,8 @@ impl HarnessApp {
                 self.draft = Some(draft);
             }
             Outcome::Saved { documents, notice } => self.saved(documents, notice),
+            Outcome::Retention(plan) => self.retention = Some(plan),
+            Outcome::Pruned(bytes) => self.set_notice(format!("已清理 {:.1} MB 的舊版本。", bytes as f64 / 1e6), false),
             Outcome::Preview(plan) => self.plan = Some(plan),
             Outcome::VersionBumped { plan, note } => self.version_bumped(plan, note),
             Outcome::Published {
@@ -410,6 +417,7 @@ impl HarnessApp {
     }
 
     fn set_deployment(&mut self, runtime: Runtime, identity: Identity) {
+        self.retention = None;
         self.runtime = Some(runtime);
         self.refresh_versions(Ok(identity));
         self.plan = None;
@@ -555,6 +563,7 @@ impl HarnessApp {
     }
 
     fn publish(&mut self, ctx: &egui::Context) {
+        self.retention = None;
         if !self.deployment_ready() || !self.plan.as_ref().is_some_and(|p| p.can_apply) {
             return;
         }
@@ -591,6 +600,7 @@ impl HarnessApp {
     }
 
     fn rollback(&mut self, ctx: &egui::Context, scope: Scope, path: PathBuf) {
+        self.retention = None;
         if self.should_hold_window() || scope == Scope::Configuration || !path.is_absolute() {
             return;
         }
@@ -610,6 +620,7 @@ impl HarnessApp {
     }
 
     fn reload_deployment(&mut self, ctx: &egui::Context) {
+        self.retention = None;
         if self.busy() {
             return;
         }

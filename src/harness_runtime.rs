@@ -3,6 +3,8 @@
 mod discovery;
 mod preview;
 mod release_version;
+mod retention;
+pub(crate) use retention::RetentionPlan;
 
 pub use release_version::{next_release_version, LabelBump, VersionStep, VERSION_PATH};
 

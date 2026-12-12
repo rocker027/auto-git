@@ -539,6 +539,7 @@ impl HarnessApp {
         theme::compact_card(ui).inner_margin(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.rollback_controls(ui);
+            self.release_cleanup(ui);
         });
     }
 
@@ -652,6 +653,38 @@ impl HarnessApp {
         }
     }
 
+    fn release_cleanup(&mut self, ui: &mut Ui) {
+        egui::CollapsingHeader::new("舊版本與空間清理").show(ui, |ui| {
+            let ready = self.runtime.is_some() && !self.busy();
+            if ui.add_enabled(ready, Button::new("查詢本機版本")).clicked() {
+                if let Some(runtime) = self.runtime.clone() {
+                    self.retention = None;
+                    self.submit(ui.ctx(), "正在查詢本機版本", move || {
+                        Ok(Outcome::Retention(runtime.retention_plan()?))
+                    });
+                }
+            }
+            let Some(plan) = &self.retention else { return };
+            for (label, entries) in [("保留", &plan.retained), ("可清理", &plan.candidates)] {
+                for entry in entries {
+                    ui.label(format!("{label}　{:.12}　{:.1} MB", entry.hash, entry.bytes as f64 / 1e6))
+                        .on_hover_text(&entry.hash);
+                }
+            }
+            if !plan.unknown_references.is_empty() {
+                ui.colored_label(ui.visuals().warn_fg_color, "有版本引用無法確認，已暫停清理。")
+                    .on_hover_text(plan.unknown_references.join("\n"));
+            } else if plan.candidates.is_empty() {
+                ui.label("目前沒有可清理的版本。");
+            } else {
+                let label = format!("清理 {} 個版本（{:.1} MB）…", plan.candidates.len(), plan.eligible_bytes as f64 / 1e6);
+                if ui.add_enabled(ready, Button::new(label)).clicked() {
+                    self.confirm = Some(Confirmation::Prune);
+                }
+            }
+        });
+    }
+
     fn rollback_controls(&mut self, ui: &mut Ui) {
         egui::CollapsingHeader::new("發布紀錄與還原").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -701,6 +734,13 @@ impl HarnessApp {
         let response = egui::Modal::new(egui::Id::new("harness-confirm")).show(ctx, |ui| {
             ui.set_max_width(440.0);
             let button = match action {
+                Confirmation::Prune => {
+                    ui.heading("永久刪除這些舊版本？");
+                    if let Some(plan) = &self.retention {
+                        ui.label(format!("共 {} 個版本，預計釋放 {:.1} MB。依賴這些版本的收據可能無法還原。", plan.candidates.len(), plan.eligible_bytes as f64 / 1e6));
+                    }
+                    "永久刪除"
+                }
                 Confirmation::Discard => {
                     ui.heading("捨棄未儲存的修改？");
                     if let Some(draft) = &self.draft {
@@ -729,6 +769,11 @@ impl HarnessApp {
         });
         if response.inner == Some(true) {
             match self.confirm.take() {
+                Some(Confirmation::Prune) => {
+                    if let (Some(runtime), Some(plan)) = (self.runtime.clone(), self.retention.take()) {
+                        self.submit(ctx, "正在清理舊版本", move || Ok(Outcome::Pruned(runtime.prune(plan)?)));
+                    }
+                }
                 Some(Confirmation::Discard) => self.discard_draft(),
                 Some(Confirmation::Rollback(scope, path)) => self.rollback(ctx, scope, path),
                 None => (),

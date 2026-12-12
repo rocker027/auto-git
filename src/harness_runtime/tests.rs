@@ -302,3 +302,44 @@ esac
     assert!(runtime.publish(&plan)?.verified);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an installed harness and Python >= 3.11"]
+fn retention_prunes_only_confirmed_unused_fixture_releases() -> Result<()> {
+    let mut runtime = Runtime::discover()?;
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    runtime.home = base.join("home");
+    runtime.state = base.join("state");
+    fs::create_dir(&runtime.home)?;
+    let releases = runtime.state.join("releases");
+    let hashes = ["a".repeat(64), "b".repeat(64)];
+    for hash in &hashes {
+        write_fixture_file(
+            &releases.join(hash),
+            "release.json",
+            &serde_json::to_vec(&json!({"hash":hash,"files":{},"symlinks":{}}))?,
+        );
+    }
+    let activate = |hash: &str| -> Result<()> {
+        fs::write(runtime.state.join("active.json"), serde_json::to_vec(&json!({
+            "schema": 1, "clis": {"codex": {"release": releases.join(hash)}}
+        }))?)?;
+        Ok(())
+    };
+    activate(&hashes[0])?;
+    let stale = runtime.retention_plan()?;
+    assert_eq!(stale.candidates.len(), 1);
+    assert_eq!(stale.candidates[0].hash, hashes[1]);
+    activate(&hashes[1])?;
+    assert!(runtime.prune(stale).is_err());
+    assert!(hashes.iter().all(|hash| releases.join(hash).exists()));
+    let fresh = runtime.retention_plan()?;
+    let expected = fresh.eligible_bytes;
+    assert!(expected > 0);
+    assert_eq!(runtime.prune(fresh)?, expected);
+    assert!(!releases.join(&hashes[0]).exists());
+    assert!(releases.join(&hashes[1]).exists());
+    assert!(!runtime.retention_plan()?.can_prune());
+    Ok(())
+}
