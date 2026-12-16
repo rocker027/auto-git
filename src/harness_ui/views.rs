@@ -621,6 +621,7 @@ impl HarnessApp {
             ui.set_width(ui.available_width());
             self.rollback_controls(ui);
             self.release_cleanup(ui);
+            self.evidence_storage(ui);
         });
     }
 

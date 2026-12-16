@@ -14,7 +14,11 @@ fn preference_file(name: &str) -> Result<PathBuf> {
     Ok(dirs.config_dir().join(name))
 }
 
-fn save(path: &Path, value: impl Serialize) -> Result<()> {
+pub fn storage_watch_file() -> Result<PathBuf> {
+    preference_file("storage-watch.json")
+}
+
+pub(crate) fn save(path: &Path, value: impl Serialize) -> Result<()> {
     let dir = path.parent().context("設定目錄無效")?;
     fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;

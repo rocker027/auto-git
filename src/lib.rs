@@ -23,6 +23,7 @@ pub mod qmd_ops;
 mod safe_files;
 pub mod scheduler;
 pub mod status;
+pub mod storage_watch;
 pub mod tab_bar;
 pub mod theme;
 mod timeline;

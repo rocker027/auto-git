@@ -5,6 +5,7 @@ mod hub;
 #[cfg(test)]
 mod hub_flow_test;
 mod inspector;
+mod storage_view;
 mod version_lookup;
 
 use hub::HubWorkspace;
@@ -19,6 +20,7 @@ use crate::harness_runtime::{
     VersionStep,
 };
 use crate::harness_source::{Document, DocumentKind, SkillRouting, Source};
+use crate::storage_watch::{system_notifier, StorageWatch};
 use anyhow::{Context, Result};
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -153,6 +155,7 @@ pub struct HarnessApp {
     notice: Option<Notice>,
     job: Option<Job>,
     confirm: Option<Confirmation>,
+    storage: Option<StorageWatch>,
 }
 
 impl HarnessApp {
@@ -165,6 +168,7 @@ impl HarnessApp {
         });
         let mut app = Self::empty(candidate.as_deref());
         app.hub = HubWorkspace::connect();
+        app.storage = Some(start_storage_watch());
         if let Some((scope, path)) = harness_prefs::last_receipt() {
             app.receipt_scope = scope;
             app.receipt = path.display().to_string();
@@ -211,6 +215,7 @@ impl HarnessApp {
             notice: None,
             job: None,
             confirm: None,
+            storage: None,
         }
     }
 
@@ -251,6 +256,7 @@ impl HarnessApp {
 
     pub fn finish_notes(&mut self) {
         self.lookup = None;
+        self.storage = None;
         if let Some(notes) = self.hub.notes_mut() {
             notes.finish_embedded();
         }
@@ -722,6 +728,14 @@ fn commit_label(
         "預覽已過期，未更新版號，請重新預覽。"
     );
     bump.commit(source)
+}
+
+fn start_storage_watch() -> StorageWatch {
+    StorageWatch::start(
+        harness_prefs::storage_watch_file().ok(),
+        Box::new(|cancel| Runtime::discover()?.storage_overview(cancel)),
+        system_notifier(),
+    )
 }
 
 fn discover() -> Result<(Runtime, Identity)> {

@@ -2,16 +2,21 @@ use super::*;
 use crate::git_push::{own_process_group, stop_with_helpers};
 use serde::Deserialize;
 use std::io::{BufReader, Read, Seek};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(180);
 
 // Use anonymous files so neither output stream can fill a pipe while we poll
-// for cancellation. Only the read-only plan command takes this path.
-fn run_query(command: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Value> {
-    ensure!(!cancel.load(Ordering::Relaxed), "已取消版本查詢");
+// for cancellation. Only read-only commands take this path.
+pub(super) fn run_json(
+    command: &mut Command,
+    label: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<(Value, ExitStatus)> {
+    ensure!(!cancel.load(Ordering::Relaxed), "已取消{label}");
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     own_process_group(command);
@@ -20,23 +25,20 @@ fn run_query(command: &mut Command, cancel: &AtomicBool, timeout: Duration) -> R
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()
-        .context("無法啟動版本查詢")?;
+        .with_context(|| format!("無法啟動{label}"))?;
     let started = Instant::now();
     let status = loop {
         if cancel.load(Ordering::Relaxed) || started.elapsed() >= timeout {
             stop_with_helpers(&mut child);
-            ensure!(!cancel.load(Ordering::Relaxed), "已取消版本查詢");
-            bail!(
-                "版本查詢超過 {} 秒，已停止。請稍後再試。",
-                timeout.as_secs()
-            );
+            ensure!(!cancel.load(Ordering::Relaxed), "已取消{label}");
+            bail!("{label}超過 {} 秒，已停止。請稍後再試。", timeout.as_secs());
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
             Err(error) => {
                 stop_with_helpers(&mut child);
-                return Err(error).context("無法取得版本查詢狀態");
+                return Err(error).with_context(|| format!("無法取得{label}狀態"));
             }
         }
     };
@@ -47,10 +49,15 @@ fn run_query(command: &mut Command, cancel: &AtomicBool, timeout: Duration) -> R
             .rewind()
             .and_then(|()| stderr.take(4096).read_to_end(&mut detail));
         format!(
-            "版本查詢未傳回有效 JSON（{status}）\n{}",
+            "{label}未傳回有效 JSON（{status}）\n{}",
             String::from_utf8_lossy(&detail).trim()
         )
     })?;
+    Ok((value, status))
+}
+
+fn run_query(command: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Value> {
+    let (value, status) = run_json(command, "版本查詢", cancel, timeout)?;
     ensure!(status.success(), "{}", diagnostic(&value));
     Ok(value)
 }

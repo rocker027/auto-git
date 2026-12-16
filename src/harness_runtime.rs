@@ -6,7 +6,9 @@ mod preview;
 mod receipts;
 mod release_version;
 mod retention;
+mod storage;
 pub(crate) use retention::RetentionPlan;
+pub use storage::{DiskSpace, PruneSummary, StorageOverview, TaskUsage};
 
 pub use release_version::{next_release_version, LabelBump, VersionStep, VERSION_PATH};
 
@@ -87,18 +89,22 @@ pub struct Publication {
 }
 
 impl Runtime {
-    fn command(&self, source: Option<&Path>) -> Command {
+    fn home_command(&self) -> Command {
         let mut command = Command::new(&self.python);
         command
             .args(["-E", "-s", "-B"])
             .arg(self.root.join("tools/harness.py"))
             .arg("--home")
             .arg(&self.home)
-            .arg("--state")
-            .arg(&self.state)
             .current_dir(&self.root)
             .env("PATH", discovery::command_path(&self.home))
             .env("HOME", &self.home);
+        command
+    }
+
+    fn command(&self, source: Option<&Path>) -> Command {
+        let mut command = self.home_command();
+        command.arg("--state").arg(&self.state);
         if let Some(source) = source {
             command.arg("--source").arg(source);
         }
